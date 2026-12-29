@@ -1,0 +1,118 @@
+import SwiftUI
+
+struct AgentSettings: View {
+    @Bindable var store: Store
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    @State private var choosingZone = false
+
+    var body: some View {
+        if choosingZone {
+            ZonePicker(store: store, showing: $choosingZone)
+        } else {
+            settings
+        }
+    }
+
+    private var settings: some View {
+        let available = store.available.union(store.manualAgents)
+        let keys = store.ordered(available)
+        let included = store.included
+        return VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("玻璃透明度").font(.headline)
+                    Spacer()
+                    Text(store.transparency, format: .percent.precision(.fractionLength(0))).monospacedDigit()
+                    Button("恢复默认") { store.transparency = 0.56 }.controlSize(.small)
+                }
+                HStack {
+                    Text("柔白")
+                    Slider(value: $store.transparency, in: 0.2...0.8, step: 0.01)
+                        .accessibilityLabel("玻璃透明度")
+                    Text("通透")
+                }.foregroundStyle(.secondary).font(.callout)
+                Divider().padding(.vertical, 2)
+                HStack {
+                    Text("计数方式").font(.headline)
+                    Text(store.countStyle.tokens(123_450_000)).font(.callout).monospacedDigit().foregroundStyle(Color.ink)
+                    Spacer()
+                    Picker("计数方式", selection: $store.countStyle) {
+                        Text("中文 · 万 / 亿").tag(CountStyle.chinese)
+                        Text("英文 · K / M / B").tag(CountStyle.english)
+                    }.labelsHidden().pickerStyle(.segmented).frame(width: 243)
+                }
+                HStack {
+                    Text("菜单栏显示").font(.headline)
+                    Text(store.menuText).font(.callout).monospacedDigit().foregroundStyle(Color.ink)
+                    Spacer()
+                    Picker("菜单栏显示", selection: $store.showCost) {
+                        Text("今日 Token").tag(false)
+                        Text("今日费用").tag(true)
+                    }.labelsHidden().pickerStyle(.segmented).frame(width: 243)
+                }
+                HStack {
+                    Text("统计时区").font(.headline)
+                    Text(dayKey(.now, calendar: store.calendar)).font(.callout).foregroundStyle(.secondary)
+                    Spacer()
+                    Button { choosingZone = true } label: {
+                        HStack {
+                            Text(ZonePicker.name(store.zoneID)).lineLimit(1)
+                            Text(ZonePicker.offset(TimeZone(identifier: store.zoneID) ?? .current))
+                            Image(systemName: "chevron.right")
+                        }
+                    }.buttonStyle(.borderless)
+                }
+                if reduceTransparency { Text("系统已开启「减少透明度」，当前使用实色背景。").font(.caption) }
+            }.padding(14).glassInset()
+            HStack {
+                Text("统计智能体").font(.headline)
+                Spacer()
+                Picker("统计模式", selection: Binding(
+                    get: { store.automaticAgents },
+                    set: { auto in store.setAgents(auto ? nil : store.manualAgents.isEmpty ? available : store.manualAgents) }
+                )) {
+                    Text("自动识别").tag(true)
+                    Text("手动选择").tag(false)
+                }.labelsHidden().pickerStyle(.segmented).frame(width: 190)
+            }
+            Text(store.automaticAgents ? "自动纳入新发现的日志和历史记录。点选任一智能体即可改为手动选择。" : "仅统计勾选的智能体，取消勾选会保留原始记录。")
+                .foregroundStyle(.secondary).font(.callout)
+            HStack {
+                Text("已选 \(included.count) / \(keys.count)").fontWeight(.medium)
+                Spacer()
+                Button("恢复图标顺序") { store.resetOrder() }
+                Button("仅选本机日志（\(store.snapshot.detected.count)）") {
+                    store.setAgents(store.snapshot.detected)
+                }.disabled(store.snapshot.detected.isEmpty)
+                Button("全选") { store.setAgents(available) }
+                Button("清空") { store.setAgents([]) }
+            }.controlSize(.small)
+            ScrollView {
+                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
+                    ForEach(keys, id: \.self) { key in
+                        let active = included.contains(key)
+                        Button {
+                            store.setAgents(included.symmetricDifference([key]))
+                        } label: {
+                            HStack(spacing: 10) {
+                                AgentIcon(key: key).frame(width: 26)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(names[key] ?? key).fontWeight(.medium).lineLimit(1)
+                                    Text(store.snapshot.detected.contains(key) ? "本机日志" : store.available.contains(key) ? "历史记录" : "暂未检测到")
+                                        .font(.caption).foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Image(systemName: active ? "checkmark.circle.fill" : "circle")
+                                    .foregroundStyle(active ? Color.ink : Color.secondary)
+                            }
+                            .padding(.horizontal, 12).frame(height: 48)
+                            .background(active ? Color.blue.opacity(0.09) : .clear, in: .rect(cornerRadius: 11))
+                            .glassInset(radius: 11).contentShape(Rectangle())
+                        }.buttonStyle(.plain).accessibilityAddTraits(active ? .isSelected : [])
+                    }
+                }
+            }
+        }
+    }
+}

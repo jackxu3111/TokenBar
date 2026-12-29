@@ -1,0 +1,14 @@
+build/
+__pycache__/
+.DS_Store
+*.sqlite*
+*.db*
+*.jsonl
+*.log
+*.zip
+*.exe
+*.dmg
+.env*
+.vs/
+bin/
+obj/
