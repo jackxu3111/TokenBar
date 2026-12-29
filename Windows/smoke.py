@@ -10,7 +10,7 @@ app = Path(__file__).resolve().parents[1] / 'build/TokenBar-win-x64'
 with tempfile.TemporaryDirectory() as temp:
     root = Path(temp)
     env = dict(os.environ, USERPROFILE=temp, LOCALAPPDATA=str(root / 'Local'),
-               APPDATA=str(root / 'Roaming'), HOME=temp)
+               APPDATA=str(root / 'Roaming'), HOME=temp, TOKENBAR_ARCHIVE_INDEX='', TOKENBAR_AGY_DIR='')
     logs = root / '.claude/projects/demo'
     logs.mkdir(parents=True)
     record = dict(type='assistant', timestamp=dt.datetime.now(dt.timezone.utc).isoformat(),

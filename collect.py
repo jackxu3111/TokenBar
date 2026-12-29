@@ -1,4 +1,5 @@
 """Local usage importer. Never persist prompts, responses, credentials or project paths."""
+from contextlib import closing
 import csv
 import datetime as dt
 import hashlib
@@ -36,13 +37,12 @@ def digest(value):
 
 def normalize(model):
     name = (model or 'unknown').lower().split('/')[-1]
-    name = re.sub(r'[-:]free$|@\d+k$', '', name)
-    return re.sub(r'^deepseek-v4\.1-flash(?:-sg|-\d{4})?$', 'deepseek-v4.1-flash', name)
+    return re.sub(r'[-:]free$|@\d+k$', '', name)
 
 
 def history():
     # Keep daily rollups and unexpired rows from the same SQLite snapshot.
-    with readonly(CC) as db:
+    with closing(readonly(CC)) as db:
         db.execute('begin')
         prices = {k.lower(): list(map(float, v)) for k, _, *v in db.execute('select * from model_pricing')}
         cut = dict(db.execute('select app_type,max(created_at) from proxy_request_logs group by 1'))
@@ -105,9 +105,14 @@ def files():
                          ('gemini','.gemini/tmp/*/chats/session-*.jsonl'),('grokbuild','.grok/sessions/*/*/usage.json')]:
         for path in HOME.glob(pattern):
             yield app,path
-    support = (Path(os.environ.get('APPDATA', HOME / 'AppData/Roaming'))
-               if sys.platform == 'win32' else HOME / 'Library/Application Support')
-    for root, pattern in [(HOME, '.gemini/antigravity*/brain/*'), (support, 'orca/agy-sessions/*/brain/*')]:
+    roots = [(HOME, '.gemini/antigravity*/brain/*')]
+    extra = os.environ.get('TOKENBAR_AGY_DIR')
+    if extra:
+        if Path(extra).is_absolute():
+            roots.append((Path(extra), '*/brain/*'))
+        else:
+            warnings.add('Antigravity 额外目录需使用绝对路径')
+    for root, pattern in roots:
         for folder in root.glob(pattern):
             log = folder/'.system_generated/logs'
             for path in [log/'transcript_full.jsonl', *log.glob('chunks/transcript_full/*.jsonl')]:
@@ -159,7 +164,7 @@ def scan(db, cut):
             warnings.add(app)
     if OC.exists():
         try:
-            with readonly(OC) as source:
+            with closing(readonly(OC)) as source:
                 detected.add('opencode')
                 for sid,key,t,data in source.execute("""select session_id,id,time_created,data from session_message
                     where type in ('assistant','compaction') and time_created>=?""",(cut.get('opencode',0)*1000,)):
@@ -177,26 +182,25 @@ def create_remote_table(db):
     db.execute("create table if not exists gcp_remote(id primary key,t,sid,model,i,o,r,w,app)")
 
 
-def backup_rows(db, seen, zone=None):
-    # This archive predates the CC Switch cutoff. Never apply the live-log cursor here.
-    root = HOME / 'Claude-Backup/按项目分类'
-    index = root / '会话来源索引.csv'
+def archive_events(db, index):
+    # Only reuse cached data from the explicitly selected index.
+    root = index.parent
+    prefix = digest(str(index)) + ':'
     db.execute('create table if not exists gcp_cache(id integer primary key, signature text, data text)')
-    cached = db.execute('select signature,data from gcp_cache where id=1').fetchone()
-    events = json.loads(cached[1]) if cached else {}
-    create_remote_table(db)
+    cached = db.execute('select signature,data from gcp_cache where id=1 and signature like ?', (prefix+'%',)).fetchone()
     try:
         with index.open(encoding='utf-8-sig',newline='') as stream:
-            paths = {row['归档相对路径']:row['归档SHA-256'].lower() for row in csv.DictReader(stream)
-                     if row['类别']=='主会话' and '/projects/-home-dev-projects-' in row['原始路径']}
+            paths = {row['path']:row['sha256'].lower() for row in csv.DictReader(stream, strict=True)}
+        if not paths:
+            raise ValueError('empty archive index')
         files = []
         for name,checksum in sorted(paths.items()):
             path = (root/name).resolve()
-            if root.resolve() not in path.parents or path.suffix != '.jsonl':
+            if Path(name).is_absolute() or root.resolve() not in path.parents or path.suffix != '.jsonl':
                 raise ValueError('unexpected backup path')
             st = path.stat()
             files.append((path,checksum,st.st_size,st.st_mtime_ns))
-        signature = digest(str(files))
+        signature = prefix + digest(str(files))
         if not cached or cached[0] != signature:
             fresh = {}
             for path,checksum,*_ in files:
@@ -223,12 +227,21 @@ def backup_rows(db, seen, zone=None):
             if cached and not fresh:
                 raise ValueError('empty archive')
             db.execute('insert or replace into gcp_cache values(1,?,?)',(signature,json.dumps(fresh)))
-            events = fresh
-    except FileNotFoundError:
-        if cached or index.is_file():
-            warnings.add("GCP 备份文件缺失")
-    except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError):
+            return fresh
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError, RuntimeError, csv.Error):
         warnings.add('GCP 备份校验失败' + ('，显示缓存' if cached else ''))
+    return json.loads(cached[1]) if cached else {}
+
+
+def backup_rows(db, seen, zone=None):
+    create_remote_table(db)
+    events = {}
+    index = os.environ.get('TOKENBAR_ARCHIVE_INDEX')
+    if index:
+        if Path(index).is_absolute():
+            events = archive_events(db, Path(index))
+        else:
+            warnings.add('GCP 备份索引需使用绝对路径')
     excluded = set(seen)
     excluded.update(key for key, in db.execute("select id from tail where app in ('claude','agy')"))
     for row in events.values():
@@ -248,90 +261,8 @@ def backup_rows(db, seen, zone=None):
     return [[*group,*counts,'gcp'] for group,counts in grouped.items()]
 
 
-MUSE = {'muse-ember', 'muse-ember-1.0'}
-
-
-def muse_tiers(rows, zone=None):
-    """Reconcile per-request thresholds against archived totals without adding any usage."""
-    targets = [r for r in rows if r[1] == 'opencode' and r[2] in MUSE]
-    if not targets:
-        return rows
-    buckets = {}
-    if OC.exists():
-        try:
-            with readonly(OC) as db:
-                for timestamp,sid,model,payload in db.execute("""
-                    select time_created/1000,session_id,
-                        json_extract(data,'$.model.id'),json_extract(data,'$.tokens')
-                    from session_message where type in ('assistant','compaction')
-                    and json_extract(data,'$.model.id') like '%muse-ember%'
-                    and json_type(data,'$.tokens')='object'"""):
-                    u = json.loads(payload)
-                    cache = u.get('cache') or {}
-                    nums = [u['input'], u['output']+u.get('reasoning',0), cache.get('read',0), cache.get('write',0)]
-                    if not any(nums):
-                        continue
-                    long = nums[0]+nums[2]+nums[3] > 200000
-                    for session in ('',digest(sid)):
-                        day = dt.datetime.fromtimestamp(timestamp,zone if session else None).date().isoformat()
-                        pair = buckets.setdefault((day,normalize(model),session),[[0]*5,[0]*5])
-                        for n,v in enumerate([1,*nums]):
-                            pair[long][n] += v
-        except (sqlite3.Error,KeyError,ValueError,TypeError):
-            buckets.clear()
-    result = []
-    for r in rows:
-        if r[1] != 'opencode' or r[2] not in MUSE:
-            result.append(r)
-            continue
-        tiers = buckets.get((r[0],r[2],r[3]))
-        if tiers and [a+b for a,b in zip(*tiers)] == list(r[4:9]):
-            for long,nums in enumerate(tiers):
-                if nums[0]:
-                    result.append([*r[:4],*nums,'local',bool(long)])
-        else:
-            if r[5]+r[7]+r[8] > 200000 and r[4] > 1:
-                warnings.add('Muse 部分历史缺明细，按基础价估算')
-            result.append([*r[:9],'local',r[4] == 1 and r[5]+r[7]+r[8] > 200000])
-    return result
-
-
-def reference_prices(prices):
-    rates = {model:prices.get(target) or fallback for model,target,fallback in (
-        ('codex-auto-review','gpt-5.6-luna',[0.2,1.2,0.02,0.25]),
-        ('big-pickle','deepseek-v4-pro',[1.32,3.96,0.044,0]),
-        ('smart','claude-opus-5-5',[4,20,0.2,5]),
-        ('smart:high','claude-opus-5-5',[4,20,0.2,5]),
-        ('router','claude-sonnet-4-6',[3,15,0.3,3.75]))}
-    rates.update({'gpt-reserve':[0.2,1.2,0.02,0.2],
-                  'mai-code-2-flash':[0.05,0.25,0.005,0.05]})
-    for name in MUSE:
-        rates[name] = [0.1,0.5,0.004,0.1]
-    return rates
-
-
-# Explicit comparisons are valuation choices, not claims about model identity.
-COMPARISONS = {
-    'codex-auto-review':'gpt-5.6-luna', 'big-pickle':'deepseek-v4-pro',
-    'smart':'claude-opus-5-5', 'smart:high':'claude-opus-5-5', 'router':'claude-sonnet-4-6',
-}
-ALIASES = {
-    'orchestrator-argon':'gemini-4-argon',
-    'gemini-3.1-pro':'gemini-3.1-pro-preview',
-    'gemini-flash-worker-agy':'gemini-3.8-flash',
-    'gemini-pro-orchestrator-g1-pro':'gemini-3.1-pro-preview',
-    'claude-haiku-4-5':'claude-haiku-4-5-20251001',
-}
-
-# USD per million: input, output, cache read, cache write.
-PUBLIC_RATES = {
-    'k-exaone_v2.5': [0.12,0.62,0.12,0.12],
-    'inkling-2-small': [0.30,1,0.03,0.30],
-    'nemotron-3.5-lightning': [0.05,0.16,0.01,0.05],
-    'nemotron-3.5-super-vl': [0.15,0.50,0.02,0.15],
-    'glm-5.2-maas': [1.40,4.40,0.14,1.40],
-    'beam': [0.125,0.40,0.015,0.125],
-}
+# USD per million tokens: input, output, cache read, cache write.
+DEFAULT_RATE = [0.30, 1.20, 0.006, 0]
 
 
 def price_candidates(name):
@@ -340,8 +271,6 @@ def price_candidates(name):
         name = name[5:]
         yield name
     while True:
-        if name in ALIASES:
-            yield ALIASES[name]
         if name.startswith('claude-'):
             canonical = re.sub(r'^(claude-(?:haiku|sonnet|opus)-\d+)\.(\d+)', r'\1-\2', name)
             if canonical != name:
@@ -360,15 +289,10 @@ def price_candidates(name):
 
 
 def resolve_prices(models, prices):
-    references = reference_prices(prices)
-    rates, aliases = {}, dict(COMPARISONS)
+    rates, aliases = {}, {}
     for model in set(models):
-        if model in references:
-            rates[model] = references[model]
-        elif any(prices.get(model, [])):
+        if any(prices.get(model, [])):
             rates[model] = prices[model]
-        elif model in PUBLIC_RATES:
-            rates[model] = PUBLIC_RATES[model]
         else:
             for base in price_candidates(model):
                 if any(prices.get(base, [])):
@@ -389,10 +313,7 @@ def group_days(rows, zone):
     return [[*key,*values] for key,values in grouped.items()]
 
 
-def main(zone=None):
-    os.umask(0o077)
-    ROOT.mkdir(parents=True,exist_ok=True)
-    db=sqlite3.connect(ROOT/'usage.sqlite')
+def collect_rows(db, zone):
     db.executescript("""create table if not exists tail(id primary key,t,app,model,sid,i,o,r,w);
         create table if not exists scanned(id primary key,modified);
         create table if not exists baseline(id primary key,data);""")
@@ -414,12 +335,17 @@ def main(zone=None):
     rows.extend(backup_rows(db,seen,zone))
     db.commit()
     rows.extend(group_days(db.execute("select t,app,model,sid,1,i,o,r,w from tail"),zone))
-    rows=muse_tiers(rows,zone)
+    return rows, detected, prices
+
+
+def main(zone=None):
+    os.umask(0o077)
+    ROOT.mkdir(parents=True,exist_ok=True)
+    with closing(sqlite3.connect(ROOT/'usage.sqlite')) as db:
+        rows, detected, prices = collect_rows(db, zone)
     rates,aliases=resolve_prices((r[2] for r in rows), prices)
     # Keep fallback separate so unmatched models remain identifiable in Pricing.
-    flash = prices.get('deepseek-v4-flash') or []
-    rates['*'] = flash if len(flash) == 4 and any(flash) else [0.30,1.20,0.006,0]
-    aliases['*'] = 'deepseek-v4-flash'
+    rates['*'] = DEFAULT_RATE
     now = dt.datetime.now(zone)
     print(json.dumps(dict(clock=now.strftime("%H:%M:%S"), today=now.date().isoformat(),
                           rows=rows, detected=detected, prices=rates, aliases=aliases,

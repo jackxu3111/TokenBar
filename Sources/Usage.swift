@@ -3,7 +3,6 @@ import Foundation
 struct Entry: Decodable, Sendable {
     let day, app, model, session: String
     let source: String
-    let longContext: Bool
     let count: Int
     let tokens: [Int]
     init(from decoder: Decoder) throws {
@@ -15,7 +14,6 @@ struct Entry: Decodable, Sendable {
         count = try c.decode(Int.self)
         tokens = try (0..<4).map { _ in try c.decode(Int.self) }
         source = c.isAtEnd ? "local" : try c.decode(String.self)
-        longContext = c.isAtEnd ? false : try c.decode(Bool.self)
     }
 }
 
@@ -94,8 +92,7 @@ struct Report {
             let value = r.tokens.reduce(0,+)
             models[r.model,default:0] += value
             guard source.isEmpty || source == r.source else { continue }
-            var rate = prices[r.model] ?? prices["*"]
-            if r.longContext { rate = rate?.map { $0 * 3 } }
+            let rate = prices[r.model] ?? prices["*"]
             if r.day == end { currentDay.add(r,rate:rate) }
             guard agent.isEmpty || agent == r.app else { continue }
             if r.source == "gcp" && r.day > (lastGCPDay ?? "") { lastGCPDay = r.day }

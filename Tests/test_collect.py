@@ -5,34 +5,49 @@ import tempfile
 import unittest
 from unittest.mock import patch
 from pathlib import Path
-from contextlib import redirect_stdout
+from contextlib import closing, redirect_stdout
 from io import StringIO
 
 
+@patch.dict(c.os.environ, TOKENBAR_AGY_DIR='', TOKENBAR_ARCHIVE_INDEX='')
 class UsageTest(unittest.TestCase):
-    def test_windows_orca_zone_switch(self):
+    def test_windows_optional_logs_zone_switch(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(c, 'warnings', set()):
             home = Path(tmp)
-            roaming = home / 'Roaming'
-            logs = roaming / 'orca/agy-sessions/profile/brain/s1/.system_generated/logs'
+            extra = home / 'profiles'
+            logs = extra / 'profile/brain/s1/.system_generated/logs'
             logs.mkdir(parents=True)
             record = dict(type='PLANNER_RESPONSE', created_at='2026-06-01T16:01:00Z',
                           step_index=1, model='demo', input_tokens=12, output_tokens=3)
             (logs / 'transcript_full.jsonl').write_text(json.dumps(record) + '\n')
             with patch.multiple(c, HOME=home, ROOT=home/'cache', CC=home/'cc.db', OC=home/'oc.db'), \
-                    patch.object(c.sys, 'platform', 'win32'), patch.dict(c.os.environ, APPDATA=str(roaming)):
+                    patch.object(c.sys, 'platform', 'win32'):
+                self.assertEqual(list(c.files()), [])
+                c.os.environ['TOKENBAR_AGY_DIR'] = str(extra)
                 for zone, day in [('Asia/Shanghai', '2026-06-02'), ('UTC', '2026-06-01')]:
                     with redirect_stdout(StringIO()) as out:
                         c.main(c.ZoneInfo(zone))
                     snap = json.loads(out.getvalue())
                     self.assertEqual(len(snap['rows']), 1)
+                    self.assertEqual(snap['prices'], {'*': [0.3, 1.2, 0.006, 0]})
+                    self.assertEqual(snap['aliases'], {})
                     self.assertEqual(snap['rows'][0][:3], [day, 'agy', 'demo'])
                     self.assertEqual(snap['rows'][0][4:9], [1, 12, 3, 0, 0])
                     self.assertRegex(snap['clock'], r'^\d{2}:\d{2}:\d{2}$')
 
     def test_cost_key(self):
-        for name in ['opencode/deepseek-v4.1-flash-free','deepseek-v4.1-flash-1214','DeepSeek-V4.1-Flash']:
-            self.assertEqual(c.normalize(name),'deepseek-v4.1-flash')
+        for name in ['provider/demo-free', 'Demo:free', 'demo@128k', 'DEMO']:
+            self.assertEqual(c.normalize(name),'demo')
+        self.assertEqual(c.normalize('demo-1214'), 'demo-1214')
+        self.assertEqual(c.normalize(None), 'unknown')
+
+    def test_standard_logs(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(c, 'HOME', Path(tmp)):
+            logs = c.HOME/'.gemini/antigravity/brain/session/.system_generated/logs/chunks/transcript_full'
+            logs.mkdir(parents=True)
+            chunk = logs/'1.jsonl'
+            chunk.touch()
+            self.assertEqual(list(c.files()), [('agy', chunk)])
 
     def test_splits(self):
         x = dict(type='token_usage_record',timestamp=100,payload=dict(thread_id='a',model='m',
@@ -46,9 +61,9 @@ class UsageTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)
             oc = home/'opencode.db'
-            with sqlite3.connect(oc) as db:
+            with closing(sqlite3.connect(oc)) as db, db:
                 db.execute('create table session_message(session_id,id,time_created,data,type)')
-                msg = dict(model=dict(id='deepseek-v4.1-flash-free'),tokens=dict(input=12,output=3,reasoning=4,cache=dict(read=8,write=1)))
+                msg = dict(model=dict(id='demo-free'),tokens=dict(input=12,output=3,reasoning=4,cache=dict(read=8,write=1)))
                 db.execute("insert into session_message values('s','m',1700000000000,?,'assistant')",(json.dumps(msg),))
             with patch.multiple(c, HOME=home,ROOT=home/'cache',CC=home/'cc.db',OC=oc):
                 for i in range(2):
@@ -69,35 +84,63 @@ class UsageTest(unittest.TestCase):
 
     def test_gcp_archive(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(c,'HOME',Path(tmp)), patch.object(c,'warnings',set()):
-            root = Path(tmp)/'Claude-Backup/按项目分类'
+            root = Path(tmp)/'archive'
             root.mkdir(parents=True)
             db = sqlite3.connect(':memory:')
+            self.addCleanup(db.close)
             db.execute('create table tail(id,app)')
             msg = dict(id='msg1',model='test',usage=dict(input_tokens=1,output_tokens=3,cache_read_input_tokens=5))
             record = dict(timestamp='2026-10-01T14:22:00Z',sessionId='s',type='assistant',message=msg)
             raw = (json.dumps(record)+'\n') * 2
-            index = '类别,原始路径,归档相对路径,归档SHA-256\n'
+            index = 'path,sha256\n'
             for name in ('old','new'):
-                (root/(name+'.jsonl')).write_text(raw)
-                index += f'主会话,.claude/projects/-home-dev-projects-demo/a,{name}.jsonl,{c.hashlib.sha256(raw.encode()).hexdigest()}\n'
-            (root/'会话来源索引.csv').write_text(index)
+                (root/(name+'.jsonl')).write_bytes(raw.encode())
+                index += f'{name}.jsonl,{c.hashlib.sha256(raw.encode()).hexdigest()}\n'
+            (root/'index.csv').write_text(index)
+            self.assertEqual(c.backup_rows(db,[]), [])
+            c.os.environ['TOKENBAR_ARCHIVE_INDEX'] = str(root/'index.csv')
             rows = c.backup_rows(db,[])
             self.assertEqual(rows[0][4:],[1,1,3,5,0,'gcp'])
             self.assertEqual(c.backup_rows(db,[]),rows)
             self.assertEqual(c.backup_rows(db,[c.digest('claude:s:msg1')]),[])
+            key = c.digest('claude:s:msg1')
+            db.execute('insert into gcp_remote values(?,?,?,?,?,?,?,?,?)',
+                       (key, c.stamp(record['timestamp'])-1, c.digest('s'), 'test', 9, 0, 0, 0, 'claude'))
+            self.assertEqual(c.backup_rows(db,[]), rows)
+            db.execute('delete from gcp_remote')
             (root/'old.jsonl').write_text('invalid')
             self.assertEqual(c.backup_rows(db,[]),rows)
             self.assertTrue(c.warnings)
+            for other in ('', str(root/'missing.csv')):
+                c.os.environ['TOKENBAR_ARCHIVE_INDEX'] = other
+                self.assertEqual(c.backup_rows(db,[]), [])
+
+    def test_archive_path_boundary(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(c, 'warnings', set()):
+            root = Path(tmp)/'archive'
+            root.mkdir()
+            index = root/'index.csv'
+            outside = root.parent/'outside.jsonl'
+            outside.write_bytes(b'{}')
+            checksum = c.hashlib.sha256(outside.read_bytes()).hexdigest()
+            with closing(sqlite3.connect(':memory:')) as db:
+                for path in ('../outside.jsonl', str(outside)):
+                    c.warnings.clear()
+                    index.write_text(f'path,sha256\n{path},{checksum}\n')
+                    with patch.object(Path, 'read_bytes', side_effect=AssertionError):
+                        self.assertEqual(c.archive_events(db,index), {})
+                    self.assertTrue(c.warnings)
 
     def test_remote_snapshot(self):
         import import_gcp
         with tempfile.TemporaryDirectory() as tmp, patch.object(c,'HOME',Path(tmp)):
             db = sqlite3.connect(':memory:')
+            self.addCleanup(db.close)
             db.execute('create table tail(id,app)')
             db.execute('create table gcp_cache(id integer primary key,signature,data)')
             key = c.digest('claude:s:m')
             row = [1700000000,c.digest('s'),'foo',2,3,4,5]
-            db.execute('insert into gcp_cache values(1,?,?)',('old',json.dumps({key:row})))
+            db.execute('insert into gcp_cache values(1,?,?)',('old',json.dumps({c.digest('other'):row})))
             data = {'events':{key:row+['claude'],c.digest('agy:s:1'):row+['agy']}}
             with patch.object(c,'warnings',set()), redirect_stdout(StringIO()):
                 for _ in range(2):
@@ -108,30 +151,17 @@ class UsageTest(unittest.TestCase):
                     self.assertEqual(len(c.backup_rows(db,[key])),1)
 
     def test_prices(self):
-        rates=c.reference_prices({})
-        self.assertEqual(rates['smart'],rates['smart:high'])
-        self.assertEqual(rates['router'],[3,15,.3,3.75])
-        self.assertEqual(rates['gpt-reserve'][:3],[.2,1.2,.02])
-        self.assertEqual(rates['big-pickle'],[1.32,3.96,.044,0])
-        self.assertEqual(rates['codex-auto-review'],[.2,1.2,.02,.25])
-
-    def test_muse_tiers(self):
-        with tempfile.TemporaryDirectory() as tmp, patch.object(c,'OC',Path(tmp)/'oc.db'):
-            with sqlite3.connect(c.OC) as db:
-                db.execute("create table session_message(time_created,session_id,data,type)")
-                for read in (199999,200000):
-                    data=dict(model=dict(id='meta/muse-ember:free'),tokens=dict(input=1,output=2,cache=dict(read=read)))
-                    db.execute("insert into session_message values(1700000000000,'s',?,'assistant')",(json.dumps(data),))
-            day=c.dt.datetime.fromtimestamp(1700000000).date().isoformat()
-            rows=c.muse_tiers([[day,'opencode','muse-ember','',2,2,4,399999,0]])
-            self.assertEqual([(r[7],r[10]) for r in rows],[(199999,False),(200000,True)])
+        prices = {'demo': [1,2,3,4], 'zero': [0]*4}
+        rates, aliases = c.resolve_prices(['demo','zero','unknown','demo-unlisted'], prices)
+        self.assertEqual(rates, {'demo': prices['demo']})
+        self.assertEqual(aliases, {})
 
     def test_aliases(self):
         base=[1,2,3,4]
-        prices={m:base for m in ('claude-opus-4-6','gpt-5.5','gemini-4-hydrogen','gemini-4-argon')}
-        names=['claude-opus-4.6-thinking','claude-opus-4-6-thinking','gpt-5.5-2026-04-23',
-               'gemini-4-hydrogen-tiered-high','orchestrator-argon']
-        rates,aliases=c.resolve_prices(names+['unknown','gpt-5.5-unlisted','iceman'],prices)
+        prices={m:base for m in ('claude-opus-4-6','gpt-demo','gemini-demo')}
+        names=['claude-opus-4.6-thinking','claude-opus-4-6-thinking','gpt-demo-2025-01-01',
+               'auto-gemini-demo-tiered-high','gemini-demo-task','gpt-demo:high']
+        rates,aliases=c.resolve_prices(names+['unknown','gpt-demo-unlisted'],prices)
         self.assertEqual(set(rates),set(names))
         for name in names:
             self.assertEqual(rates[name],prices[aliases[name]])
@@ -139,13 +169,6 @@ class UsageTest(unittest.TestCase):
         rates,aliases=c.resolve_prices(names,prices)
         self.assertEqual(rates[names[0]],prices[names[0]])
         self.assertNotIn(names[0],aliases)
-
-    def test_reference_channels(self):
-        rates,_=c.resolve_prices(['glm-5.2-maas','k-exaone_v2.5','beam','flint-40b'],{'beam':[0]*4})
-        self.assertEqual(rates['glm-5.2-maas'][2],.14)
-        self.assertEqual(rates['k-exaone_v2.5'][:2],[.12,.62])
-        self.assertGreater(rates['beam'][0],0)
-        self.assertNotIn('flint-40b',rates)
 
     def test_reporting_zones(self):
         rows = [[c.stamp(when),'claude','x','s',1,2,3,4,5] for when in (

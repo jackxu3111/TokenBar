@@ -3,7 +3,7 @@ import SwiftUI
 @MainActor @Observable final class Store {
     let fx: Exchange
     var snapshot = Snapshot(rows:[], prices:[:], warnings:[], aliases:[:], detected:[])
-    var overrides = (try? JSONDecoder().decode([String:[Double]].self,from:UserDefaults.standard.data(forKey:"rates") ?? Data())) ?? [:]
+    var overrides: [String:[Double]]
     var busy = false
     var expanded = false { didSet { if expanded != oldValue { resize?() } } }
     var pricing = false { didSet { if pricing != oldValue { resize?() } } }
@@ -142,6 +142,7 @@ import SwiftUI
 
     init(fx: Exchange = Exchange(), automatic: Bool = true, defaults: UserDefaults = .standard) {
         self.defaults = defaults
+        overrides = (try? JSONDecoder().decode([String:[Double]].self, from: defaults.data(forKey:"rates") ?? Data())) ?? [:]
         showCost = defaults.bool(forKey: "menuCost")
         let id = defaults.string(forKey: "reportZone") ?? "Asia/Shanghai"
         zoneID = id
@@ -168,7 +169,7 @@ import SwiftUI
 
     func save(_ model: String, _ values: [Double]?) {
         overrides[model] = values
-        UserDefaults.standard.set(try? JSONEncoder().encode(overrides),forKey:"rates")
+        defaults.set(try? JSONEncoder().encode(overrides),forKey:"rates")
     }
     static func collect(at script: URL, zone target: TimeZone) async throws -> Snapshot {
         try await Task.detached(priority:.utility) {

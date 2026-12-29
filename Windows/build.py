@@ -3,6 +3,7 @@ from pathlib import Path
 import hashlib
 import shutil
 import subprocess
+import sys
 import urllib.request
 import zipfile
 import os
@@ -55,5 +56,4 @@ shutil.copy('Icons/LICENSE',icons)
 shutil.copy('Assets/TokenBar.png',icons)
 zones = (out/'runtime/tzdata/zones').read_text(encoding='utf8').splitlines()
 (out/'zones.txt').write_text('\n'.join(sorted(set(zones))),encoding='utf8')
-shutil.make_archive(str(out),'zip',out.parent,out.name)
-print(out.with_suffix('.zip'))
+subprocess.run([sys.executable, '-I', 'package_release.py', str(out)], check=True)

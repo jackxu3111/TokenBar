@@ -25,6 +25,8 @@ namespace TokenBar
             source = "gcp";
             if (Current().Sum.Tokens != 0) return 4;
             source = "";
+            custom["*"] = new[] { 2d, 4d, 0d, 0d };
+            if (Math.Abs(Current().Sum.Cost - .004) > 1e-8) return 11;
             custom["demo-model"] = new[] { 1d, 2d, 0d, 0d };
             if (Math.Abs(Current().Sum.Cost - .002) > 1e-8) return 5;
             custom.Clear();

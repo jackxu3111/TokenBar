@@ -7,28 +7,11 @@ struct Pricing: View {
     @State private var values = ["","","",""]
 
     private var priceNote: String {
-        switch model {
-        case "*": return store.overrides["*"] == nil
-            ? "默认跟随 DeepSeek V4 Flash，仅用于没有单独价格的模型。"
-            : "仅用于没有单独价格的模型。恢复默认后跟随 DeepSeek V4 Flash。"
-        case "smart", "smart:high": return "按 Claude Opus 5.5 对标估算，可单独覆盖。"
-        case "router": return "按 Claude Sonnet 4.6 对标估算，可单独覆盖。"
-        case "gpt-reserve": return "Luna Reserve 按 GPT-5.6 Luna 的基础 API 单价估算。"
-        case "muse-ember", "muse-ember-1.0": return "Muse Ember 1.0 基础价。单次输入含缓存超过 20 万时整次按 3 倍计价，自定义价同样适用。"
-        case "mai-code-2-flash": return "GitHub Copilot 公布的促销参考价，优惠期至 2027 年 5 月 17 日。"
-        case "big-pickle": return "按 DeepSeek V4 Pro 对标估算，可单独覆盖。"
-        case "codex-auto-review": return "Codex 自动审批按 GPT-5.6 Luna 对标估算，可单独覆盖。"
-        case "k-exaone_v2.5": return "LG 官方免费，按 Core.Today 付费参考价估算。"
-        case "beam", "nemotron-3.5-lightning": return "按 OpenRouter 同型号付费线路的价格快照估算。"
-        case "nemotron-3.5-super-vl": return "按 OpenCode 同型号付费线路估算。"
-        case "glm-5.2-maas": return "按 Google Cloud 上的 GLM-5.2 单价估算。"
-        case "inkling-2-small": return "按 Thinking Machines Tinker 的 Inkling 2 Small 参考价估算。"
-        default:
-            if let base = store.snapshot.aliases[model] {
-                return "参考 \(base) 估算。单独设置价格后优先使用自定义价。"
-            }
-            return "同名模型的 Free 和付费版本共用单价。统一单价只用于没有参考价或自定义价格的模型。"
+        if model == "*" { return "统一单价仅用于没有参考价或自定义价格的模型。" }
+        if let base = store.snapshot.aliases[model] {
+            return "参考 \(base) 估算。单独设置价格后优先使用自定义价。"
         }
+        return "同名模型的 Free 和付费版本共用单价。统一单价只用于没有参考价或自定义价格的模型。"
     }
 
     func load(_ key: String) {
@@ -77,7 +60,7 @@ struct Pricing: View {
                 Text("按累计 Token 排序").font(.caption).foregroundStyle(.secondary)
             }
             HStack {
-                TextField("搜索模型，如 deepseek",text:$query).textFieldStyle(.roundedBorder)
+                TextField("搜索模型",text:$query).textFieldStyle(.roundedBorder)
                 Toggle("无单独价格",isOn:$store.missingOnly)
                 Button("统一单价") { load("*") }
             }
