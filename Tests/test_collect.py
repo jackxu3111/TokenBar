@@ -1141,3 +1141,82 @@ class BuiltinPricingTest(unittest.TestCase):
             models, aliases = c.load_builtin_prices(warn)
         self.assertEqual((models, aliases), ({}, {}))
         self.assertIn('内置价格表不可用', warn)
+
+
+class PrefilterAndIsolationTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+        self.cache = self.home / 'cache'
+        self.cc = self.home / 'cc.db'
+        self.oc = self.home / 'oc.db'
+        self.ledger = self.cache / 'usage.sqlite'
+        ctx = patch.multiple(c, HOME=self.home, ROOT=self.cache, CC=self.cc, OC=self.oc, warnings=set())
+        ctx.start()
+        self.addCleanup(ctx.stop)
+        env = patch.dict(os.environ, HOME=str(self.home), TOKENBAR_AGY_DIR='', TOKENBAR_ARCHIVE_INDEX='')
+        env.start()
+        self.addCleanup(env.stop)
+
+    def test_full_line_prefilter_skips_unrelated_and_catches_late_usage(self):
+        claude_path = self.home / '.claude/projects/d/big.jsonl'
+        claude_path.parent.mkdir(parents=True, exist_ok=True)
+        pad = 'x' * 600
+        huge = 'z' * 120000
+        unrelated = json.dumps(dict(type='user', content=huge))
+        late_usage = json.dumps(dict(type='assistant', timestamp=100, sessionId='s1', padding=pad,
+                                     message=dict(id='m1', model='m', usage=dict(input_tokens=11, output_tokens=2))))
+        escaped_usage = (
+            '{"type":"assistant","timestamp":110,"sessionId":"s1",'
+            '"message":{"id":"m2","model":"m","\\u0075sage":{"input_tokens":7,"output_tokens":3}}}'
+        )
+        claude_path.write_text('\n'.join([unrelated, unrelated, late_usage, escaped_usage, '{broken']) + '\n', encoding='utf-8')
+
+        codex_path = self.home / '.codex/sessions/2026/12/01/r.jsonl'
+        codex_path.parent.mkdir(parents=True, exist_ok=True)
+        codex_unrelated = json.dumps(dict(type='response_item', payload=huge))
+        codex_meta = json.dumps(dict(type='session_meta', timestamp=100, payload=dict(id='cx1')))
+        codex_turn = json.dumps(dict(type='turn_context', timestamp=101, payload=dict(turn_id='t1', model='gpt-5.4')))
+        codex_rec = json.dumps(dict(type='token_usage_record', timestamp=102, payload=dict(
+            thread_id='cx1', turn_id='t1', response_id='r1', model='gpt-5.4',
+            usage=dict(input_tokens=20, cached_input_tokens=5, output_tokens=4),
+        )))
+        codex_tc = json.dumps(dict(type='event_msg', timestamp=103, payload=dict(
+            type='token_count', info=dict(
+                last_token_usage=dict(input_tokens=20, cached_input_tokens=5, output_tokens=4),
+                total_token_usage=dict(input_tokens=20, cached_input_tokens=5, output_tokens=4),
+            )
+        )))
+        codex_path.write_text('\n'.join([codex_unrelated, codex_meta, codex_turn, codex_rec, codex_tc]) + '\n', encoding='utf-8')
+
+        self.cache.mkdir(exist_ok=True)
+        warn = set()
+        pending = {}
+        with closing(sqlite3.connect(self.ledger)) as db:
+            db.executescript('create table tail(id primary key,t,app,model,sid,i,o,r,w); create table scanned(id primary key,modified);')
+            with patch.object(c.json, 'loads', wraps=json.loads) as mock_loads:
+                c.scan(db, {}, pending, warnings_set=warn)
+                # Huge unrelated lines must never hit json.loads (only 3 Claude + 4 Codex lines parsed).
+                self.assertEqual(mock_loads.call_count, 7)
+        self.assertIn('claude', warn)
+        claude_bundle = next(b for b in pending['files'] if b['app'] == 'claude')
+        codex_bundle = next(b for b in pending['files'] if b['app'] == 'codex')
+        self.assertEqual(sum(r[5] for r in claude_bundle['tail']), 18)
+        self.assertEqual(claude_bundle['state_row'][8], 1)  # {broken counted as bad
+        self.assertEqual(len(codex_bundle['tail']), 1)
+        self.assertEqual(codex_bundle['tail'][0][5:9], (15, 4, 5, 0))
+
+    def test_opencode_row_isolation(self):
+        with closing(sqlite3.connect(self.oc)) as db, db:
+            db.execute('create table session_message(session_id,id,time_created,data,type)')
+            good1 = json.dumps(dict(model=dict(id='m'), tokens=dict(input=10, output=2)))
+            good3 = json.dumps(dict(model=dict(id='m'), tokens=dict(input=20, output=5)))
+            db.execute("insert into session_message values('s','m1',1700000000000,?,'assistant')", (good1,))
+            db.execute("insert into session_message values('s','m2',1700000001000,'{corrupt','assistant')")
+            db.execute("insert into session_message values('s','m3',1700000002000,?,'assistant')", (good3,))
+        with redirect_stdout(StringIO()) as out:
+            c.main(c.ZoneInfo('UTC'))
+        snap = json.loads(out.getvalue())
+        self.assertIn('opencode', snap['warnings'])
+        self.assertEqual(snap['rows'][0][4:7], [2, 30, 7])

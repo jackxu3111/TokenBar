@@ -36,6 +36,27 @@ PARSER_VERSIONS = {
     'grokbuild': 2,
 }
 UUID_RE = re.compile(r'([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})$')
+LINE_MARKERS = {
+    'claude': (b'"usage"', b'\\u0075'),
+    'codebuddy': (b'"usage"', b'\\u0075'),
+    'workbuddy': (b'"usage"', b'\\u0075'),
+    'agy': (b'PLANNER_RESPONSE', b'\\u0050'),
+    'copilot': (b'session.usage_record', b'\\u0073'),
+    'gemini': (b'"tokens"', b'\\u0074'),
+    'codex': (b'session_meta', b'turn_context', b'token_usage_record', b'token_count', b'\\u00'),
+}
+
+
+def _should_parse_jsonl_line(app, raw_line):
+    stripped = raw_line.strip()
+    if not stripped:
+        return False
+    if not (stripped.startswith(b'{') and stripped.endswith(b'}')):
+        return True
+    markers = LINE_MARKERS.get(app)
+    if not markers:
+        return True
+    return any(m in stripped for m in markers)
 
 
 def readonly(path):
@@ -291,7 +312,7 @@ def parse_codex_file(lines, path, file_id, cut_ts, existing_legacy_by_sid):
     no_resp_counts = {}
 
     for line_idx, raw_line in enumerate(lines):
-        if not raw_line.strip():
+        if not _should_parse_jsonl_line('codex', raw_line):
             continue
         try:
             obj = json.loads(raw_line)
@@ -613,7 +634,7 @@ def scan(db, cut, pending, extra_agy=_UNSET, warnings_set=None):
                         legacy_del = []
                 else:
                     for line in raw_lines:
-                        if not line.strip():
+                        if not _should_parse_jsonl_line(app, line):
                             continue
                         try:
                             obj = json.loads(line)
@@ -645,16 +666,19 @@ def scan(db, cut, pending, extra_agy=_UNSET, warnings_set=None):
                 detected.add('opencode')
                 for sid, key, t, data in source.execute("""select session_id,id,time_created,data from session_message
                     where type in ('assistant','compaction') and time_created>=?""", (cut.get('opencode', 0) * 1000,)):
-                    x = json.loads(data)
-                    u = x.get('tokens')
-                    if u:
-                        cache = u.get('cache') or {}
-                        row = format_row('opencode', t, sid, key, (x.get('model') or {}).get('id'),
-                                         u['input'], u['output'] + u.get('reasoning', 0),
-                                         cache.get('read'), cache.get('write'))
-                        if row:
-                            pending['tail'].append(row)
-        except (sqlite3.Error, KeyError, ValueError, TypeError, AttributeError):
+                    try:
+                        x = json.loads(data)
+                        u = x.get('tokens')
+                        if u:
+                            cache = u.get('cache') or {}
+                            row = format_row('opencode', t, sid, key, (x.get('model') or {}).get('id'),
+                                             u['input'], u['output'] + u.get('reasoning', 0),
+                                             cache.get('read'), cache.get('write'))
+                            if row:
+                                pending['tail'].append(row)
+                    except (json.JSONDecodeError, KeyError, ValueError, TypeError, AttributeError):
+                        warn.add('opencode')
+        except sqlite3.Error:
             warn.add('opencode')
     return sorted(detected)
 
