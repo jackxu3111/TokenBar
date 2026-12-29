@@ -817,3 +817,249 @@ class ProjectTest(unittest.TestCase):
         self.assertIsNone(p.match_dates(changes,[('a',t,nums),('b',t,nums)]))
         self.assertIsNone(p.match_dates(changes,[('a',t-10*p.DAY,nums),('b',t,nums)]))
         self.assertIsNone(p.match_dates([('2026-11-01',(-1,0,0,0,0))],[]))
+
+
+class CodexAndScanStateTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+        self.cache = self.home / 'cache'
+        self.cc = self.home / 'cc.db'
+        self.oc = self.home / 'oc.db'
+        self.ledger = self.cache / 'usage.sqlite'
+        ctx = patch.multiple(c, HOME=self.home, ROOT=self.cache, CC=self.cc, OC=self.oc, warnings=set())
+        ctx.start()
+        self.addCleanup(ctx.stop)
+        env = patch.dict(os.environ, HOME=str(self.home), TOKENBAR_AGY_DIR='', TOKENBAR_ARCHIVE_INDEX='')
+        env.start()
+        self.addCleanup(env.stop)
+
+    def write_lines(self, rel, items, trailing_newline=True):
+        path = self.home / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        body = '\n'.join(item if isinstance(item, str) else json.dumps(item) for item in items)
+        if trailing_newline:
+            body += '\n'
+        path.write_text(body, encoding='utf-8')
+        return path
+
+    def run_collect(self, zone='UTC'):
+        with redirect_stdout(StringIO()) as out:
+            c.main(c.ZoneInfo(zone))
+        return json.loads(out.getvalue())
+
+    def test_codex_recursive_discovery_and_legacy_token_count(self):
+        rel = '.codex/multica-sessions/a/b/c/2026/08/14/rollout-2026-08-14-11111111-1111-1111-1111-111111111111.jsonl'
+        meta_sid = '22222222-2222-2222-2222-222222222222'
+        self.write_lines(rel, [
+            dict(type='session_meta', timestamp=100, payload=dict(id=meta_sid)),
+            dict(type='turn_context', timestamp=101, payload=dict(turn_id='t1', model='gpt-5-codex')),
+            dict(type='event_msg', timestamp=150, payload=dict(type='token_count', info=None)),
+            dict(type='event_msg', timestamp=190, payload=dict(type='token_count', info=dict(
+                last_token_usage=dict(input_tokens=100, cached_input_tokens=40, cache_write_input_tokens=10, output_tokens=20),
+                total_token_usage=dict(input_tokens=100, cached_input_tokens=40, cache_write_input_tokens=10, output_tokens=20),
+            ))),
+            # Duplicate total_token_usage must be skipped.
+            dict(type='event_msg', timestamp=210, payload=dict(type='token_count', info=dict(
+                last_token_usage=dict(input_tokens=100, cached_input_tokens=40, cache_write_input_tokens=10, output_tokens=20),
+                total_token_usage=dict(input_tokens=100, cached_input_tokens=40, cache_write_input_tokens=10, output_tokens=20),
+            ))),
+            # First post-cut event must record only delta from pre-cut baseline.
+            dict(type='event_msg', timestamp=250, payload=dict(type='token_count', info=dict(
+                last_token_usage=dict(input_tokens=80, cached_input_tokens=20, cache_write_input_tokens=5, output_tokens=15),
+                total_token_usage=dict(input_tokens=180, cached_input_tokens=60, cache_write_input_tokens=15, output_tokens=35),
+            ))),
+        ])
+        self.cache.mkdir(exist_ok=True)
+        with closing(sqlite3.connect(self.ledger)) as db:
+            db.executescript('create table tail(id primary key,t,app,model,sid,i,o,r,w); create table scanned(id primary key,modified);')
+            pending = {}
+            detected = c.scan(db, {'codex': 200}, pending, warnings_set=set())
+        self.assertEqual(detected, ['codex'])
+        rows = pending['files'][0]['tail']
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0][3], 'gpt-5-codex')
+        self.assertEqual(rows[0][4], c.digest(meta_sid))
+        self.assertEqual(rows[0][5:9], (55, 15, 20, 5))
+
+    def test_codex_missing_model_fallback_and_mismatch(self):
+        self.write_lines('.codex/sessions/2026/12/01/r.jsonl', [
+            dict(type='session_meta', timestamp=100, payload=dict(id='s1')),
+            dict(type='turn_context', timestamp=101, payload=dict(turn_id='t1', model='gpt-5-alpha')),
+            dict(type='token_usage_record', timestamp=110, payload=dict(
+                thread_id='s1', turn_id='t1', response_id='r1',
+                usage=dict(input_tokens=50, cached_input_tokens=10, output_tokens=5),
+            )),
+            # Unknown turn_id must NOT borrow prior turn's model.
+            dict(type='token_usage_record', timestamp=120, payload=dict(
+                thread_id='s1', turn_id='t-missing', response_id='r2',
+                usage=dict(input_tokens=30, cached_input_tokens=0, output_tokens=4),
+            )),
+        ])
+        snap = self.run_collect()
+        self.assertIn('codex', snap['warnings'])
+        by_model = {r[2]: r[4:9] for r in snap['rows']}
+        self.assertEqual(by_model['gpt-5-alpha'], [1, 40, 5, 10, 0])
+        self.assertEqual(by_model['unknown'], [1, 30, 4, 0, 0])
+
+    def test_codex_forked_session_and_cumulative_divergence(self):
+        # Pure forked legacy session with inherited parent total_token_usage + cumulative reset.
+        self.write_lines('.codex/sessions/forked.jsonl', [
+            dict(type='session_meta', timestamp=100, payload=dict(id='f1', forked_from_id='parent')),
+            dict(type='turn_context', timestamp=101, payload=dict(turn_id='t1', model='m1')),
+            dict(type='event_msg', timestamp=110, payload=dict(type='token_count', info=dict(
+                last_token_usage=dict(input_tokens=100, cached_input_tokens=20, output_tokens=10),
+                total_token_usage=dict(input_tokens=10000000, cached_input_tokens=9000000, output_tokens=50000),
+            ))),
+            # Reset cumulative counter -> uses last_token_usage with new reset_gen.
+            dict(type='event_msg', timestamp=120, payload=dict(type='token_count', info=dict(
+                last_token_usage=dict(input_tokens=60, cached_input_tokens=10, output_tokens=5),
+                total_token_usage=dict(input_tokens=60, cached_input_tokens=10, output_tokens=5),
+            ))),
+        ])
+        # Mixed forked session where total_token_usage diverges from new thread_token_usage.
+        self.write_lines('.codex/sessions/mixed_fork.jsonl', [
+            dict(type='session_meta', timestamp=200, payload=dict(id='f2', forked_from_id='parent')),
+            dict(type='turn_context', timestamp=201, payload=dict(turn_id='t1', model='m2')),
+            dict(type='token_usage_record', timestamp=210, payload=dict(
+                thread_id='f2', turn_id='t1', response_id='nr1', model='m2',
+                usage=dict(input_tokens=70, cached_input_tokens=10, output_tokens=8),
+                thread_token_usage=dict(input_tokens=5000, cached_input_tokens=4000, output_tokens=500),
+            )),
+            dict(type='event_msg', timestamp=211, payload=dict(type='token_count', info=dict(
+                last_token_usage=dict(input_tokens=70, cached_input_tokens=10, output_tokens=8),
+                total_token_usage=dict(input_tokens=999999, cached_input_tokens=888888, output_tokens=7777),
+            ))),
+        ])
+        snap = self.run_collect()
+        self.assertEqual(snap['warnings'], [])
+        by_model = {r[2]: r[4:9] for r in snap['rows']}
+        self.assertEqual(by_model['m1'], [2, 130, 15, 30, 0])
+        self.assertEqual(by_model['m2'], [1, 60, 8, 10, 0])
+
+    def test_codex_format_switch_preserves_prefix_and_cleans_mirror(self):
+        rel = '.codex/sessions/switch.jsonl'
+        base = [
+            dict(type='session_meta', timestamp=100, payload=dict(id='sw1')),
+            dict(type='turn_context', timestamp=101, payload=dict(turn_id='t1', model='m1')),
+            dict(type='event_msg', timestamp=110, payload=dict(type='token_count', info=dict(
+                last_token_usage=dict(input_tokens=100, cached_input_tokens=0, output_tokens=10),
+                total_token_usage=dict(input_tokens=100, cached_input_tokens=0, output_tokens=10),
+            ))),
+            dict(type='event_msg', timestamp=120, payload=dict(type='token_count', info=dict(
+                last_token_usage=dict(input_tokens=200, cached_input_tokens=0, output_tokens=20),
+                total_token_usage=dict(input_tokens=300, cached_input_tokens=0, output_tokens=30),
+            ))),
+        ]
+        path = self.write_lines(rel, base)
+        snap1 = self.run_collect()
+        self.assertEqual(sum(r[4] for r in snap1['rows']), 2)
+        self.assertEqual(sum(r[5] for r in snap1['rows']), 300)
+
+        extended = base + [
+            dict(type='token_usage_record', timestamp=121, payload=dict(
+                thread_id='sw1', turn_id='t1', response_id='rb', model='m1',
+                usage=dict(input_tokens=200, cached_input_tokens=0, output_tokens=20),
+            )),
+            dict(type='token_usage_record', timestamp=130, payload=dict(
+                thread_id='sw1', turn_id='t1', response_id='rc', model='m1',
+                usage=dict(input_tokens=400, cached_input_tokens=0, output_tokens=40),
+            )),
+            dict(type='event_msg', timestamp=131, payload=dict(type='token_count', info=dict(
+                last_token_usage=dict(input_tokens=400, cached_input_tokens=0, output_tokens=40),
+                total_token_usage=dict(input_tokens=700, cached_input_tokens=0, output_tokens=70),
+            ))),
+        ]
+        self.write_lines(rel, extended)
+        os.utime(path, (path.stat().st_atime, path.stat().st_mtime + 2))
+        snap2 = self.run_collect()
+        self.assertEqual(sum(r[4] for r in snap2['rows']), 3)
+        self.assertEqual(sum(r[5] for r in snap2['rows']), 700)
+        self.assertEqual(sum(r[6] for r in snap2['rows']), 70)
+
+        # Third run unchanged must not reopen file and must keep totals identical.
+        with closing(sqlite3.connect(self.ledger)) as db:
+            pending = {}
+            with patch.object(Path, 'open', side_effect=AssertionError('should not reopen unchanged file')):
+                c.scan(db, {}, pending, warnings_set=set())
+            self.assertEqual(pending['files'], [])
+        snap3 = self.run_collect()
+        self.assertEqual(snap3['rows'], snap2['rows'])
+
+    def test_scan_state_persistent_warning_no_reread_and_pending_tail(self):
+        bad_rel = '.claude/projects/d/bad.jsonl'
+        good_line = json.dumps(dict(type='assistant', timestamp=100, sessionId='s1',
+                                    message=dict(id='m1', model='m', usage=dict(input_tokens=10, output_tokens=2))))
+        self.write_lines(bad_rel, [good_line, '{broken'])
+        snap1 = self.run_collect()
+        self.assertIn('claude', snap1['warnings'])
+        self.assertEqual(sum(r[5] for r in snap1['rows']), 10)
+        # Global warnings must stay untouched (per-snapshot isolation).
+        self.assertEqual(c.warnings, set())
+
+        # Second run: warning persists from scan_state without reopening the file.
+        run_w = set()
+        with closing(sqlite3.connect(self.ledger)) as db:
+            pending = {}
+            with patch.object(Path, 'open', side_effect=AssertionError('must not reread unchanged partial file')):
+                c.scan(db, {}, pending, warnings_set=run_w)
+        self.assertIn('claude', run_w)
+
+        # Incomplete trailing line without newline -> pending_tail, no warning.
+        part_rel = '.claude/projects/d/part.jsonl'
+        part_path = self.write_lines(part_rel, [good_line, '{"type":"assistant","partial":'], trailing_newline=False)
+        snap_part = self.run_collect()
+        with closing(sqlite3.connect(self.ledger)) as db:
+            st = db.execute("select status from scan_state where file_id=?", (c.digest(str(part_path)),)).fetchone()
+            self.assertEqual(st, ('pending_tail',))
+        # Completing the line clears pending_tail and parses cleanly.
+        m2_line = json.dumps(dict(type='assistant', timestamp=110, sessionId='s1',
+                                  message=dict(id='m2', model='m', usage=dict(input_tokens=5, output_tokens=1))))
+        self.write_lines(part_rel, [good_line, m2_line], trailing_newline=True)
+        os.utime(part_path, (part_path.stat().st_atime, part_path.stat().st_mtime + 2))
+        snap_done = self.run_collect()
+        self.assertEqual(sum(r[5] for r in snap_done['rows']), 15)
+
+        # Bumping parser version forces re-scan with unchanged mtime_ns.
+        with patch.dict(c.PARSER_VERSIONS, {'claude': 99}), closing(sqlite3.connect(self.ledger)) as db:
+            pending = {}
+            c.scan(db, {}, pending, warnings_set=set())
+            self.assertEqual(len(pending['files']), 2)
+
+        # OSError during open does not advance scan_state.
+        err_rel = '.claude/projects/d/ioerr.jsonl'
+        err_path = self.write_lines(err_rel, [good_line])
+        real_open = Path.open
+        def fail_io(self_p, *args, **kwargs):
+            if self_p == err_path:
+                raise OSError('transient read error')
+            return real_open(self_p, *args, **kwargs)
+        with patch.object(Path, 'open', fail_io):
+            snap_err = self.run_collect()
+        self.assertIn('claude', snap_err['warnings'])
+        with closing(sqlite3.connect(self.ledger)) as db:
+            self.assertIsNone(db.execute('select 1 from scan_state where file_id=?', (c.digest(str(err_path)),)).fetchone())
+
+        # Concurrent generation bump during scan causes stale bundle to be skipped by snapshot().
+        real_scan = c.scan
+        def racing_scan(db_arg, cut_arg, pending_arg, **kwargs):
+            res = real_scan(db_arg, cut_arg, pending_arg, **kwargs)
+            db_arg.execute("update scan_state set generation=generation+5 where file_id=?", (c.digest(str(part_path)),))
+            db_arg.commit()
+            return res
+        with closing(sqlite3.connect(self.ledger)) as db:
+            before_gen = db.execute("select generation from scan_state where file_id=?", (c.digest(str(part_path)),)).fetchone()[0]
+        with patch.dict(c.PARSER_VERSIONS, {'claude': 100}), patch.object(c, 'scan', racing_scan):
+            self.run_collect()
+        with closing(sqlite3.connect(self.ledger)) as db:
+            after_gen, after_ver = db.execute(
+                "select generation, parser_version from scan_state where file_id=?", (c.digest(str(part_path)),)
+            ).fetchone()
+        self.assertEqual(after_gen, before_gen + 5)
+        self.assertNotEqual(after_ver, 100)
+
+        # Verify legacy table column layouts remain unchanged.
+        with closing(sqlite3.connect(self.ledger)) as db:
+            self.assertEqual([r[1] for r in db.execute('pragma table_info(tail)')], 'id t app model sid i o r w'.split())
+            self.assertEqual([r[1] for r in db.execute('pragma table_info(scanned)')], 'id modified'.split())

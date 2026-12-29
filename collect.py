@@ -1,5 +1,6 @@
 """Local usage importer. Never persist prompts, responses, credentials or project paths."""
 import argparse
+from collections import Counter, defaultdict
 from contextlib import closing
 import csv
 import datetime as dt
@@ -23,6 +24,17 @@ OC = HOME / '.local/share/opencode/opencode.db'
 if sys.platform == 'win32' and not OC.exists():
     OC = Path(os.environ.get('APPDATA', HOME / 'AppData/Roaming')) / 'opencode/opencode.db'
 warnings = set()
+PARSER_VERSIONS = {
+    'codex': 2,
+    'claude': 2,
+    'codebuddy': 2,
+    'workbuddy': 2,
+    'copilot': 2,
+    'gemini': 2,
+    'agy': 2,
+    'grokbuild': 2,
+}
+UUID_RE = re.compile(r'([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})$')
 
 
 def readonly(path):
@@ -157,12 +169,18 @@ def resolve_archive_index(warnings_set=None, config=None):
 
 
 def files(extra_agy=_UNSET):
-    for app, pattern in [('codex','.codex/*sessions/*/*/*/*.jsonl'),('codex','.codex/*sessions/*.jsonl'),
+    seen_paths = set()
+    for app, pattern in [('codex','.codex/*sessions/**/*.jsonl'),
                          ('claude','.claude/projects/**/*.jsonl'),('codebuddy','.codebuddy/projects/**/*.jsonl'),
                          ('workbuddy','.workbuddy-ai/projects/**/*.jsonl'),('copilot','.copilot/session-state/*/events.jsonl'),
                          ('gemini','.gemini/tmp/*/chats/session-*.jsonl'),('grokbuild','.grok/sessions/*/*/usage.json')]:
         for path in HOME.glob(pattern):
-            yield app,path
+            if path.is_symlink() or not path.is_file():
+                continue
+            key = (app, str(path))
+            if key not in seen_paths:
+                seen_paths.add(key)
+                yield app, path
     roots = [(HOME, '.gemini/antigravity*/brain/*')]
     extra = resolve_agy_dir() if extra_agy is _UNSET else extra_agy
     if extra is not None:
@@ -171,65 +189,417 @@ def files(extra_agy=_UNSET):
         for folder in root.glob(pattern):
             log = folder/'.system_generated/logs'
             for path in [log/'transcript_full.jsonl', *log.glob('chunks/transcript_full/*.jsonl')]:
-                if path.exists():
-                    yield 'agy',path
+                if path.is_symlink() or not path.is_file():
+                    continue
+                key = ('agy', str(path))
+                if key not in seen_paths:
+                    seen_paths.add(key)
+                    yield 'agy', path
 
 
-def scan(db, cut, pending, extra_agy=_UNSET):
-    detected = set()
-    def add(app, when, session, key, model, *nums):
-        t = stamp(when)
-        if t <= cut.get(app,0) or not any(nums):
-            return
-        pending['tail'].append((digest(f'{app}:{session}:{key}'),t,app,normalize(model),
-                                digest(str(session)),*[int(n or 0) for n in nums]))
+def _usage_four(u):
+    if not isinstance(u, dict) or 'input_tokens' not in u or 'output_tokens' not in u:
+        raise ValueError('invalid usage object')
+    raw = (
+        u['input_tokens'],
+        u['output_tokens'],
+        u.get('cached_input_tokens', 0) or 0,
+        u.get('cache_write_input_tokens', 0) or 0,
+    )
+    if any(isinstance(v, bool) or not isinstance(v, (int, float)) or v < 0 for v in raw):
+        raise ValueError('invalid usage number')
+    return tuple(int(v) for v in raw)
 
-    for app,path in files(extra_agy=extra_agy):
+
+def _to_net_four(raw):
+    return (max(0, raw[0] - raw[2] - raw[3]), raw[1], raw[2], raw[3]), raw[0] < raw[2] + raw[3]
+
+
+def _sig_four(nums):
+    return digest(f'{nums[0]}:{nums[1]}:{nums[2]}:{nums[3]}')
+
+
+def parse_codex_file(lines, path, file_id, cut_ts, existing_legacy_by_sid):
+    match = UUID_RE.search(path.stem)
+    session_id = match[1] if match else path.stem
+    is_forked = False
+    turn_models = {}
+    current_turn_id = ''
+    last_model = None
+    prev_total = None
+    reset_gen = 0
+    turn_seq = {}
+    bad_count = 0
+    new_events = []
+    legacy_events = []
+    no_resp_counts = {}
+
+    for line_idx, raw_line in enumerate(lines):
+        if not raw_line.strip():
+            continue
         try:
-            stat = path.stat()
-            if stat.st_size:
-                detected.add(app)
-            if stat.st_mtime < cut.get(app,0):
-                continue
-            key = digest(str(path))
-            old = db.execute('select modified from scanned where id=?',(key,)).fetchone()
-            if old == (stat.st_mtime_ns,):
-                continue
-            with path.open('rb') as stream:
-                if app == 'grokbuild':
-                    data = json.load(stream)
-                    for turn in data['turns']:
-                        for model,u in turn['modelUsage'].items():
-                            read = u.get('cachedReadTokens',0)
-                            add(app,turn['endedAt'],data['sessionId'],str(turn['turnNumber'])+model,model,max(0,u['inputTokens']-read),u['outputTokens'],read,u.get('cacheCreationTokens',0))
+            obj = json.loads(raw_line)
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            bad_count += 1
+            continue
+        if not isinstance(obj, dict):
+            bad_count += 1
+            continue
+        kind = obj.get('type')
+        if kind == 'session_meta':
+            pl = obj.get('payload')
+            if isinstance(pl, dict):
+                new_sid = pl.get('id') or pl.get('thread_id')
+                if new_sid and str(new_sid) != session_id:
+                    session_id = str(new_sid)
+                    is_forked = False
+                    turn_models = {}
+                    current_turn_id = ''
+                    last_model = None
+                    prev_total = None
+                    reset_gen = 0
+                    turn_seq = {}
+                if pl.get('forked_from_id'):
+                    is_forked = True
+        elif kind == 'turn_context':
+            pl = obj.get('payload')
+            if isinstance(pl, dict):
+                tid = pl.get('turn_id') or ''
+                m_name = pl.get('model')
+                if tid:
+                    current_turn_id = str(tid)
+                if m_name:
+                    last_model = str(m_name)
+                    if tid:
+                        turn_models[str(tid)] = str(m_name)
+        elif kind == 'token_usage_record':
+            try:
+                p = obj['payload']
+                when = obj['timestamp']
+                ts = stamp(when)
+                sid = str(p.get('thread_id') or p.get('session_id') or session_id)
+                tid = str(p.get('turn_id') or '')
+                model = p.get('model')
+                if not model:
+                    if tid:
+                        if tid in turn_models:
+                            model = turn_models[tid]
+                        else:
+                            model = 'unknown'
+                            bad_count += 1
+                    elif last_model:
+                        model = last_model
+                    else:
+                        model = 'unknown'
+                        bad_count += 1
+                raw_four = _usage_four(p['usage'])
+                nums, overflow = _to_net_four(raw_four)
+                if overflow:
+                    bad_count += 1
+                resp_id = p.get('response_id')
+                if resp_id:
+                    key = str(resp_id)
                 else:
-                    for line in stream:
-                        if app=='codex' and b'token_usage_record' not in line[:180]:
+                    base_k = (sid, str(when))
+                    dup = no_resp_counts.get(base_k, 0)
+                    no_resp_counts[base_k] = dup + 1
+                    key = str(when) if dup == 0 else f'{when}#{dup}'
+                tail_id = digest(f'codex:{sid}:{key}')
+                new_events.append(dict(
+                    tail_id=tail_id, ts=ts, sid=sid, sid_digest=digest(sid),
+                    model=normalize(model), nums=nums, tid=tid, sig=_sig_four(nums), idx=line_idx,
+                ))
+            except (KeyError, ValueError, TypeError, AttributeError):
+                bad_count += 1
+        elif kind == 'event_msg':
+            pl = obj.get('payload')
+            if isinstance(pl, dict) and pl.get('type') == 'token_count':
+                info = pl.get('info')
+                if info is None:
+                    continue
+                try:
+                    if not isinstance(info, dict):
+                        raise ValueError('invalid info object')
+                    when = obj['timestamp']
+                    ts = stamp(when)
+                    cur_tot = _usage_four(info['total_token_usage'])
+                    last_four = None
+                    if isinstance(info.get('last_token_usage'), dict):
+                        try:
+                            last_four = _usage_four(info['last_token_usage'])
+                        except (KeyError, ValueError, TypeError, AttributeError):
+                            last_four = None
+                    if prev_total is None:
+                        inherited = is_forked or (
+                            last_four is not None and any(c > l for c, l in zip(cur_tot, last_four))
+                        )
+                        if inherited:
+                            if (last_four is not None and any(last_four)
+                                    and last_four[0] >= last_four[2] + last_four[3]):
+                                delta_raw = last_four
+                            else:
+                                delta_raw = None
+                        else:
+                            delta_raw = cur_tot
+                        prev_total = cur_tot
+                    elif cur_tot == prev_total:
+                        continue
+                    elif any(c < p_val for c, p_val in zip(cur_tot, prev_total)):
+                        reset_gen += 1
+                        if (last_four is not None and any(last_four)
+                                and all(l <= c for l, c in zip(last_four, cur_tot))
+                                and last_four[0] >= last_four[2] + last_four[3]):
+                            delta_raw = last_four
+                        elif not is_forked and cur_tot[0] >= cur_tot[2] + cur_tot[3]:
+                            delta_raw = cur_tot
+                        else:
+                            delta_raw = None
+                            bad_count += 1
+                        prev_total = cur_tot
+                    else:
+                        delta_raw = tuple(c - p_val for c, p_val in zip(cur_tot, prev_total))
+                        prev_total = cur_tot
+                    if delta_raw is None or not any(delta_raw):
+                        continue
+                    nums, overflow = _to_net_four(delta_raw)
+                    if overflow:
+                        bad_count += 1
+                        if (last_four is not None and any(last_four)
+                                and last_four[0] >= last_four[2] + last_four[3]):
+                            nums, _ = _to_net_four(last_four)
+                    last_net_sig = (
+                        _sig_four(_to_net_four(last_four)[0])
+                        if (last_four is not None and any(last_four)) else ''
+                    )
+                    tid = current_turn_id
+                    model = turn_models.get(tid) if tid else last_model
+                    if not model:
+                        if not tid and last_model:
+                            model = last_model
+                        else:
+                            model = 'unknown'
+                            bad_count += 1
+                    seq = turn_seq.get(tid, 0) + 1
+                    turn_seq[tid] = seq
+                    legacy_key = f'legacy:r{reset_gen}:{cur_tot[0]}:{cur_tot[1]}:{cur_tot[2]}:{cur_tot[3]}'
+                    tail_id = digest(f'codex:{session_id}:{legacy_key}')
+                    legacy_events.append(dict(
+                        tail_id=tail_id, ts=ts, sid=session_id, sid_digest=digest(session_id),
+                        model=normalize(model), nums=nums, tid=tid, seq=seq,
+                        sig=_sig_four(nums), last_sig=last_net_sig, idx=line_idx,
+                    ))
+                except (KeyError, ValueError, TypeError, AttributeError):
+                    bad_count += 1
+
+    new_by_sid = defaultdict(list)
+    legacy_by_sid = defaultdict(list)
+    for e in new_events:
+        new_by_sid[e['sid_digest']].append(e)
+    for e in legacy_events:
+        legacy_by_sid[e['sid_digest']].append(e)
+
+    tail_rows = []
+    legacy_add = []
+    legacy_del = set()
+
+    def consume_turn(pool_turn, pool_sig, sig):
+        pool_sig[sig] -= 1
+        for k in list(pool_turn):
+            if k[1] == sig and pool_turn[k] > 0:
+                pool_turn[k] -= 1
+                break
+
+    for sid_d in set(new_by_sid) | set(legacy_by_sid):
+        ne = new_by_sid.get(sid_d, [])
+        le = legacy_by_sid.get(sid_d, [])
+        for e in ne:
+            if e['ts'] > cut_ts and any(e['nums']):
+                tail_rows.append((e['tail_id'], e['ts'], 'codex', e['model'], sid_d, *e['nums']))
+        pool_turn = Counter((e['tid'], e['sig']) for e in ne)
+        pool_sig = Counter(e['sig'] for e in ne)
+        ne_has_tid = any(x['tid'] for x in ne)
+        first_new_idx = min((e['idx'] for e in ne), default=None)
+        for e in le:
+            matched = False
+            if pool_turn[(e['tid'], e['sig'])] > 0:
+                pool_turn[(e['tid'], e['sig'])] -= 1
+                pool_sig[e['sig']] -= 1
+                matched = True
+            elif e['last_sig'] and pool_turn[(e['tid'], e['last_sig'])] > 0:
+                pool_turn[(e['tid'], e['last_sig'])] -= 1
+                pool_sig[e['last_sig']] -= 1
+                matched = True
+            elif (not e['tid'] or not ne_has_tid) and pool_sig[e['sig']] > 0:
+                consume_turn(pool_turn, pool_sig, e['sig'])
+                matched = True
+            elif e['last_sig'] and (not e['tid'] or not ne_has_tid) and pool_sig[e['last_sig']] > 0:
+                consume_turn(pool_turn, pool_sig, e['last_sig'])
+                matched = True
+            if matched:
+                legacy_del.add(e['tail_id'])
+            elif first_new_idx is None or e['idx'] < first_new_idx:
+                if e['ts'] > cut_ts and any(e['nums']):
+                    tail_rows.append((e['tail_id'], e['ts'], 'codex', e['model'], sid_d, *e['nums']))
+                    legacy_add.append((e['tail_id'], sid_d, file_id, digest(e['tid']) if e['tid'] else '', e['seq'], e['sig']))
+            else:
+                bad_count += 1
+
+        db_pool_turn = Counter((digest(e['tid']) if e['tid'] else '', e['sig']) for e in ne)
+        db_pool_sig = Counter(e['sig'] for e in ne)
+        for old_tid, old_turn_hash, _old_seq, old_sig in existing_legacy_by_sid.get(sid_d, ()):
+            if old_tid in legacy_del:
+                continue
+            if db_pool_turn[(old_turn_hash, old_sig)] > 0:
+                db_pool_turn[(old_turn_hash, old_sig)] -= 1
+                db_pool_sig[old_sig] -= 1
+                legacy_del.add(old_tid)
+            elif not old_turn_hash and db_pool_sig[old_sig] > 0:
+                consume_turn(db_pool_turn, db_pool_sig, old_sig)
+                legacy_del.add(old_tid)
+
+    return tail_rows, legacy_add, sorted(legacy_del), bad_count
+
+
+def _has_table(db, name):
+    return bool(db.execute("select 1 from sqlite_master where type='table' and name=?", (name,)).fetchone())
+
+
+def scan(db, cut, pending, extra_agy=_UNSET, warnings_set=None):
+    warn = warnings if warnings_set is None else warnings_set
+    detected = set()
+    pending.setdefault('files', [])
+    pending.setdefault('tail', [])
+    pending.setdefault('scanned', [])
+
+    def format_row(app, when, session, key, model, *nums):
+        t = stamp(when)
+        if t <= cut.get(app, 0) or not any(nums):
+            return None
+        return (digest(f'{app}:{session}:{key}'), t, app, normalize(model),
+                digest(str(session)), *[int(n or 0) for n in nums])
+
+    prev_state = {}
+    if _has_table(db, 'scan_state'):
+        for row in db.execute('select app,file_id,parser_version,size,mtime_ns,device,inode,status,bad_count,generation from scan_state'):
+            prev_state[(row[0], row[1])] = row[2:]
+    existing_legacy_by_sid = defaultdict(list)
+    if _has_table(db, 'codex_legacy'):
+        for tail_id, sid_d, turn_hash, seq, sig in db.execute('select tail_id,sid,turn_id,turn_seq,usage_sig from codex_legacy'):
+            existing_legacy_by_sid[sid_d].append((tail_id, turn_hash, seq, sig))
+
+    for app, path in files(extra_agy=extra_agy):
+        try:
+            st = path.stat()
+            if st.st_size:
+                detected.add(app)
+            cut_ts = cut.get(app, 0)
+            if st.st_mtime < cut_ts:
+                continue
+            file_id = digest(str(path))
+            ver = PARSER_VERSIONS.get(app, 1)
+            prev = prev_state.get((app, file_id))
+            dev = str(getattr(st, 'st_dev', ''))
+            ino = str(getattr(st, 'st_ino', ''))
+            if prev is not None and prev[:5] == (ver, st.st_size, st.st_mtime_ns, dev, ino):
+                if prev[5] == 'partial':
+                    warn.add(app)
+                continue
+            prev_gen = prev[7] if prev is not None else None
+            next_gen = 1 if prev_gen is None else prev_gen + 1
+            with path.open('rb') as stream:
+                fst = os.fstat(stream.fileno())
+                if fst.st_size:
+                    detected.add(app)
+                raw = stream.read(fst.st_size)
+                fst2 = os.fstat(stream.fileno())
+            st_after = path.stat()
+            if (fst2.st_size < fst.st_size
+                    or str(getattr(fst2, 'st_dev', '')) != str(getattr(fst, 'st_dev', ''))
+                    or str(getattr(fst2, 'st_ino', '')) != str(getattr(fst, 'st_ino', ''))
+                    or str(getattr(st_after, 'st_ino', '')) != str(getattr(fst, 'st_ino', ''))):
+                continue
+            fdev = str(getattr(fst, 'st_dev', ''))
+            fino = str(getattr(fst, 'st_ino', ''))
+            file_tail = []
+            legacy_add = []
+            legacy_del = []
+            bad_count = 0
+            pending_tail = False
+
+            if app == 'grokbuild':
+                try:
+                    data = json.loads(raw)
+                    for turn in data['turns']:
+                        for model, u in turn['modelUsage'].items():
+                            read = u.get('cachedReadTokens', 0)
+                            row = format_row(app, turn['endedAt'], data['sessionId'],
+                                             str(turn['turnNumber']) + model, model,
+                                             max(0, u['inputTokens'] - read), u['outputTokens'],
+                                             read, u.get('cacheCreationTokens', 0))
+                            if row:
+                                file_tail.append(row)
+                except (json.JSONDecodeError, UnicodeDecodeError, KeyError, ValueError, TypeError, AttributeError):
+                    bad_count += 1
+            else:
+                raw_lines = raw.splitlines(keepends=True)
+                if raw_lines and not raw_lines[-1].endswith((b'\n', b'\r')):
+                    if raw_lines[-1].strip():
+                        try:
+                            json.loads(raw_lines[-1])
+                        except (json.JSONDecodeError, UnicodeDecodeError):
+                            raw_lines.pop()
+                            pending_tail = True
+                if app == 'codex':
+                    file_tail, legacy_add, legacy_del, bad_count = parse_codex_file(
+                        raw_lines, path, file_id, cut_ts, existing_legacy_by_sid
+                    )
+                    if pending_tail:
+                        legacy_del = []
+                else:
+                    for line in raw_lines:
+                        if not line.strip():
                             continue
                         try:
-                            item = event(app,json.loads(line),path)
+                            obj = json.loads(line)
+                            if not isinstance(obj, dict):
+                                bad_count += 1
+                                continue
+                            item = event(app, obj, path)
                             if item:
-                                add(app,*item)
-                        except json.JSONDecodeError:
-                            continue
-                        except (KeyError,ValueError,TypeError,AttributeError):
-                            warnings.add(app)
-            pending['scanned'].append((key, stat.st_mtime_ns))
-        except (OSError,ValueError,KeyError,TypeError):
-            warnings.add(app)
+                                row = format_row(app, *item)
+                                if row:
+                                    file_tail.append(row)
+                        except (json.JSONDecodeError, UnicodeDecodeError, KeyError, ValueError, TypeError, AttributeError):
+                            bad_count += 1
+            status = 'partial' if bad_count else ('pending_tail' if pending_tail else 'ok')
+            if status == 'partial':
+                warn.add(app)
+            state_row = (app, file_id, ver, fst.st_size, fst.st_mtime_ns, fdev, fino, status, bad_count, next_gen)
+            scanned_row = (file_id, fst.st_mtime_ns) if status in ('ok', 'partial') else None
+            pending['files'].append(dict(
+                app=app, file_id=file_id, prev_gen=prev_gen,
+                state_row=state_row, scanned_row=scanned_row,
+                tail=file_tail, legacy_add=legacy_add, legacy_del=legacy_del,
+            ))
+        except (OSError, ValueError, KeyError, TypeError):
+            warn.add(app)
     if OC.exists():
         try:
             with closing(readonly(OC)) as source:
                 detected.add('opencode')
-                for sid,key,t,data in source.execute("""select session_id,id,time_created,data from session_message
-                    where type in ('assistant','compaction') and time_created>=?""",(cut.get('opencode',0)*1000,)):
-                    x=json.loads(data)
-                    u=x.get('tokens')
+                for sid, key, t, data in source.execute("""select session_id,id,time_created,data from session_message
+                    where type in ('assistant','compaction') and time_created>=?""", (cut.get('opencode', 0) * 1000,)):
+                    x = json.loads(data)
+                    u = x.get('tokens')
                     if u:
-                        cache=u.get('cache') or {}
-                        add('opencode',t,sid,key,(x.get('model') or {}).get('id'),u['input'],u['output']+u.get('reasoning',0),cache.get('read'),cache.get('write'))
-        except (sqlite3.Error,KeyError,ValueError,TypeError,AttributeError):
-            warnings.add('opencode')
+                        cache = u.get('cache') or {}
+                        row = format_row('opencode', t, sid, key, (x.get('model') or {}).get('id'),
+                                         u['input'], u['output'] + u.get('reasoning', 0),
+                                         cache.get('read'), cache.get('write'))
+                        if row:
+                            pending['tail'].append(row)
+        except (sqlite3.Error, KeyError, ValueError, TypeError, AttributeError):
+            warn.add('opencode')
     return sorted(detected)
 
 
@@ -237,11 +607,12 @@ def create_remote_table(db):
     db.execute("create table if not exists gcp_remote(id primary key,t,sid,model,i,o,r,w,app)")
 
 
-def read_backup(db, index=_UNSET):
+def read_backup(db, index=_UNSET, warnings_set=None):
     # Only reuse cached data from the explicitly selected index.
+    warn = warnings if warnings_set is None else warnings_set
     db.execute('create table if not exists gcp_cache(id integer primary key, signature text, data text)')
     create_remote_table(db)
-    selected = resolve_archive_index() if index is _UNSET else index
+    selected = resolve_archive_index(warn) if index is _UNSET else index
     if selected is None:
         return {}, None, None
     root = selected.parent
@@ -311,7 +682,7 @@ def read_backup(db, index=_UNSET):
             events = json.loads(cached[1])
         return events, update, dict(prefix=prefix, usage_sig=usage_sig, proj_sig=proj_sig, files=file_list, failed=False)
     except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError, RuntimeError, csv.Error):
-        warnings.add('GCP 备份校验失败' + ('，显示缓存' if cached else ''))
+        warn.add('GCP 备份校验失败' + ('，显示缓存' if cached else ''))
         return (json.loads(cached[1]) if cached else {}, None,
                 dict(prefix=prefix, usage_sig=cached[0] if cached else '', proj_sig='', files=None, failed=True))
 
@@ -422,24 +793,46 @@ def main(zone=None, labels=True):
 
 
 def snapshot(db, zone, labels):
+    run_warnings = set()
     db.executescript("""create table if not exists tail(id primary key,t,app,model,sid,i,o,r,w);
         create table if not exists scanned(id primary key,modified);
-        create table if not exists baseline(id primary key,data);""")
+        create table if not exists baseline(id primary key,data);
+        create table if not exists scan_state(
+            app text not null,
+            file_id text not null,
+            parser_version integer not null,
+            size integer not null,
+            mtime_ns integer not null,
+            device text,
+            inode text,
+            status text not null,
+            bad_count integer not null default 0,
+            generation integer not null default 1,
+            primary key(app, file_id)
+        );
+        create table if not exists codex_legacy(
+            tail_id text primary key,
+            sid text not null,
+            file_id text not null,
+            turn_id text not null,
+            turn_seq integer not null,
+            usage_sig text not null
+        );""")
     if not labels and db.execute("select 1 from sqlite_master where type='table' and name='project_labels'").fetchone():
         with db:
             db.execute('delete from project_labels')
             if db.execute("select 1 from sqlite_master where type='table' and name='project_meta_state'").fetchone():
                 db.execute('update project_meta_state set labels_enabled=0')
-    config = _load_sources_config(warnings)
-    extra_agy = resolve_agy_dir(warnings, config)
-    archive_index = resolve_archive_index(warnings, config)
-    prepared = read_backup(db, archive_index)
+    config = _load_sources_config(run_warnings)
+    extra_agy = resolve_agy_dir(run_warnings, config)
+    archive_index = resolve_archive_index(run_warnings, config)
+    prepared = read_backup(db, archive_index, warnings_set=run_warnings)
     meta = observed = None
     try:
         projects = load_projects()
-        meta = projects.Metadata(db, HOME, OC, labels, warnings, extra_agy=extra_agy, archive=prepared[2])
+        meta = projects.Metadata(db, HOME, OC, labels, run_warnings, extra_agy=extra_agy, archive=prepared[2])
     except Exception:
-        warnings.add('项目元数据不可用')
+        run_warnings.add('项目元数据不可用')
 
     def observe(source):
         nonlocal observed
@@ -447,7 +840,7 @@ def snapshot(db, zone, labels):
             try:
                 observed = projects.capture(source, normalize)
             except Exception:
-                warnings.add('项目归档暂不可用')
+                run_warnings.add('项目归档暂不可用')
 
     saved = db.execute('select data from baseline where id=1').fetchone()
     before = saved[0] if saved else ''
@@ -462,14 +855,14 @@ def snapshot(db, zone, labels):
                 after = json.dumps(current)
             else:
                 observed = None
-                warnings.add('CC Switch 快照回退')
+                run_warnings.add('CC Switch 快照回退')
         except (sqlite3.Error,ValueError):
             observed = None
-            warnings.add('CC Switch')
+            run_warnings.add('CC Switch')
 
     # Read external files before taking the cache write lock.
-    pending = {'tail': [], 'scanned': []}
-    detected = scan(db, cut, pending, extra_agy=extra_agy)
+    pending = {'tail': [], 'scanned': [], 'files': []}
+    detected = scan(db, cut, pending, extra_agy=extra_agy, warnings_set=run_warnings)
     gcp, catalog = [], {}
     with db:
         db.execute('begin immediate')
@@ -477,11 +870,29 @@ def snapshot(db, zone, labels):
             raise sqlite3.OperationalError('snapshot changed during refresh')
         if after != before:
             db.execute('insert or replace into baseline values(1,?)', (after,))
-        db.executemany('insert or replace into tail values(?,?,?,?,?,?,?,?,?)', pending['tail'])
-        db.executemany('insert or replace into scanned values(?,?)', pending['scanned'])
+        for b in pending['files']:
+            cur = db.execute('select generation from scan_state where app=? and file_id=?',
+                             (b['app'], b['file_id'])).fetchone()
+            if (cur[0] if cur else None) != b['prev_gen']:
+                continue
+            if b['legacy_del']:
+                db.executemany('delete from tail where id=?', ((k,) for k in b['legacy_del']))
+                db.executemany('delete from codex_legacy where tail_id=?', ((k,) for k in b['legacy_del']))
+            if b['tail']:
+                db.executemany('insert or replace into tail values(?,?,?,?,?,?,?,?,?)', b['tail'])
+            if b['legacy_add']:
+                db.executemany('insert or replace into codex_legacy values(?,?,?,?,?,?)', b['legacy_add'])
+            db.execute('insert or replace into scan_state values(?,?,?,?,?,?,?,?,?,?)', b['state_row'])
+            if b['scanned_row']:
+                db.execute('insert or replace into scanned values(?,?)', b['scanned_row'])
+        if pending['tail']:
+            db.executemany('insert or replace into tail values(?,?,?,?,?,?,?,?,?)', pending['tail'])
+        if pending['scanned']:
+            db.executemany('insert or replace into scanned values(?,?)', pending['scanned'])
         for app, limit in cut.items():
             db.execute('delete from tail where app=? and t<=?',(app,limit))
         db.executemany('delete from tail where id=?', ((k,) for k in seen))
+        db.execute('delete from codex_legacy where tail_id not in (select id from tail)')
         rows = group_days(rows,zone)
         rows.extend(backup_rows(db,seen,zone,prepared,gcp))
         tail = db.execute('select id,t,app,model,sid,i,o,r,w from tail').fetchall()
@@ -498,7 +909,7 @@ def snapshot(db, zone, labels):
                 rows, catalog = projects.annotate(db, meta, rows, tail, gcp, tail_start, zone)
             except Exception:
                 db.execute('rollback to attribution')
-                warnings.add('项目归属暂不可用')
+                run_warnings.add('项目归属暂不可用')
                 meta = None
             db.execute('release attribution')
         if meta is None:
@@ -509,7 +920,7 @@ def snapshot(db, zone, labels):
     now = dt.datetime.now(zone)
     print(json.dumps(dict(clock=now.strftime("%H:%M:%S"), today=now.date().isoformat(),
                           rows=rows, projects=catalog, detected=detected, prices=rates, aliases=aliases,
-                          warnings=sorted(warnings))))
+                          warnings=sorted(run_warnings))))
 
 
 if __name__=='__main__':
