@@ -36,12 +36,24 @@ extract('tz.zip', 'https://files.pythonhosted.org/packages/0a/66/9a06c2227fedfd4
 sdk = subprocess.check_output(['dotnet','--list-sdks'],text=True).strip().splitlines()[-1]
 compiler = Path(sdk.split('[',1)[1].rstrip(']'))/sdk.split()[0]/'Roslyn/bincore/csc.dll'
 refs = cache/'build/.NETFramework/v4.8'
-assemblies = ['mscorlib','System','System.Core','System.Drawing','System.Windows.Forms','System.Web.Extensions','System.Net.Http']
+assemblies = ['mscorlib','System','System.Core','System.Drawing','System.Windows.Forms','System.Web.Extensions','System.Net.Http','WindowsBase','PresentationCore','PresentationFramework','System.Xaml','System.Xml']
 subprocess.run(['dotnet',str(compiler),'-nologo','-nostdlib+','-noconfig','-target:winexe','-platform:x64',
     '-optimize+','-deterministic+','-utf8output','-win32icon:Assets/TokenBar.ico','-win32manifest:Windows/app.manifest',
     '-out:'+str(out/'TokenBar.exe'),*['-r:'+str(refs/(a+'.dll')) for a in assemblies],
     *map(str,sorted(Path('Windows').glob('*.cs')))],check=True)
-for f in ('collect.py','README.md','LICENSE','NOTICE.md'):
+for f in ('collect.py','README.md','LICENSE','NOTICE.md','gcp_export.py'):
     shutil.copy(f,out)
+# The embeddable runtime isolates module search paths. Keep sibling imports inside runtime.
+shutil.copy('collect.py',out/'runtime')
+shutil.copy('import_gcp.py',out/'runtime')
+icons = out/'Icons'
+icons.mkdir()
+for directory in ('Windows/Icons','Icons'):
+    for file in Path(directory).glob('*.png'):
+        shutil.copy(file, icons)
+shutil.copy('Icons/LICENSE',icons)
+shutil.copy('Assets/TokenBar.png',icons)
+zones = (out/'runtime/tzdata/zones').read_text(encoding='utf8').splitlines()
+(out/'zones.txt').write_text('\n'.join(sorted(set(zones))),encoding='utf8')
 shutil.make_archive(str(out),'zip',out.parent,out.name)
 print(out.with_suffix('.zip'))

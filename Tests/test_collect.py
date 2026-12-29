@@ -10,6 +10,26 @@ from io import StringIO
 
 
 class UsageTest(unittest.TestCase):
+    def test_windows_orca_zone_switch(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(c, 'warnings', set()):
+            home = Path(tmp)
+            roaming = home / 'Roaming'
+            logs = roaming / 'orca/agy-sessions/profile/brain/s1/.system_generated/logs'
+            logs.mkdir(parents=True)
+            record = dict(type='PLANNER_RESPONSE', created_at='2026-06-01T16:01:00Z',
+                          step_index=1, model='demo', input_tokens=12, output_tokens=3)
+            (logs / 'transcript_full.jsonl').write_text(json.dumps(record) + '\n')
+            with patch.multiple(c, HOME=home, ROOT=home/'cache', CC=home/'cc.db', OC=home/'oc.db'), \
+                    patch.object(c.sys, 'platform', 'win32'), patch.dict(c.os.environ, APPDATA=str(roaming)):
+                for zone, day in [('Asia/Shanghai', '2026-06-02'), ('UTC', '2026-06-01')]:
+                    with redirect_stdout(StringIO()) as out:
+                        c.main(c.ZoneInfo(zone))
+                    snap = json.loads(out.getvalue())
+                    self.assertEqual(len(snap['rows']), 1)
+                    self.assertEqual(snap['rows'][0][:3], [day, 'agy', 'demo'])
+                    self.assertEqual(snap['rows'][0][4:9], [1, 12, 3, 0, 0])
+                    self.assertRegex(snap['clock'], r'^\d{2}:\d{2}:\d{2}$')
+
     def test_cost_key(self):
         for name in ['opencode/deepseek-v4.1-flash-free','deepseek-v4.1-flash-1214','DeepSeek-V4.1-Flash']:
             self.assertEqual(c.normalize(name),'deepseek-v4.1-flash')

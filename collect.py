@@ -105,8 +105,10 @@ def files():
                          ('gemini','.gemini/tmp/*/chats/session-*.jsonl'),('grokbuild','.grok/sessions/*/*/usage.json')]:
         for path in HOME.glob(pattern):
             yield app,path
-    for pattern in ['.gemini/antigravity*/brain/*','Library/Application Support/orca/agy-sessions/*/brain/*']:
-        for folder in HOME.glob(pattern):
+    support = (Path(os.environ.get('APPDATA', HOME / 'AppData/Roaming'))
+               if sys.platform == 'win32' else HOME / 'Library/Application Support')
+    for root, pattern in [(HOME, '.gemini/antigravity*/brain/*'), (support, 'orca/agy-sessions/*/brain/*')]:
+        for folder in root.glob(pattern):
             log = folder/'.system_generated/logs'
             for path in [log/'transcript_full.jsonl', *log.glob('chunks/transcript_full/*.jsonl')]:
                 if path.exists():
@@ -418,7 +420,10 @@ def main(zone=None):
     flash = prices.get('deepseek-v4-flash') or []
     rates['*'] = flash if len(flash) == 4 and any(flash) else [0.30,1.20,0.006,0]
     aliases['*'] = 'deepseek-v4-flash'
-    print(json.dumps(dict(today=dt.datetime.now(zone).date().isoformat(),rows=rows,detected=detected,prices=rates,aliases=aliases,warnings=sorted(warnings))))
+    now = dt.datetime.now(zone)
+    print(json.dumps(dict(clock=now.strftime("%H:%M:%S"), today=now.date().isoformat(),
+                          rows=rows, detected=detected, prices=rates, aliases=aliases,
+                          warnings=sorted(warnings))))
 
 
 if __name__=='__main__':

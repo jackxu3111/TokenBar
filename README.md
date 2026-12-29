@@ -14,11 +14,14 @@
 
 ## Windows 使用与构建
 
-左键托盘图标打开或隐藏看板，右键切换统计时区、中文计数、托盘今日费用提示及登录自启。选择智能体和日期区间可过滤概览与排行。点击热力图日期查看单日，再点一次清除。点击「模型定价」可设置四类单价和统一兜底。选择人民币时从 Frankfurter 更新汇率。
+新版使用 WPF 绘制与 Mac 相同的白玻璃面板和蓝色热力图。悬停托盘图标约 180 毫秒展开，移出约 350 毫秒收起。单击打开后可继续操作，右键可打开设置或退出。Windows 任务栏在底部时，动画从下方向上滑出。系统无法启用模糊或处于高对比度时会使用实色背景。
 
-Windows 版为首版原生 WinForms 看板，和 macOS 共享采集器。当前没有 macOS 的玻璃动画、图标拖动、多选以及独立云端来源筛选。时区支持北京时间、跟随系统、洛杉矶、东京、伦敦和 UTC。数据及设置保存在 %LOCALAPPDATA%/TokenBar。退出后可删除该目录清理缓存。
+- 从顶部拖动智能体图标，点击图标筛选。设置支持自动识别、手动多选、透明度、计数方式、登录自启及可搜索的 IANA 时区。Windows 托盘仅提供图标和提示，勾选「悬浮」可常驻显示今日 Token 或费用，拖动小窗可调整位置。
+- 热力图可切换 Token 和费用。点击日期筛选，展开明细后可按智能体、模型、会话查看排行。点击智能体行查看其模型。模型定价页以美元录入，可预览人民币换算。汇率来自 Frankfurter。
+- 数据及设置保存在 `%LOCALAPPDATA%/TokenBar`。程序会读取旧版 options.json 和 prices.json。关闭后可删除缓存目录。升级时要解压到新文件夹，保留所有文件和子目录。
+- 已导入 GCP 快照时顶部显示来源切换。在包目录的 CMD 中执行 `runtime\python.exe -IB runtime\import_gcp.py < snapshot.json` 可导入由 gcp_export.py 生成的统计快照。无需上传会话或复制 SSH 凭据。
 
-从源码构建需 Python 3.10+、.NET SDK 8+ 和网络连接。运行 `python Windows/build.py`，输出 build/TokenBar-win-x64.zip。脚本下载并校验固定版本的 Python 嵌入包、tzdata 和编译引用，支持在 Mac 交叉构建。Windows 上运行 `python Windows/smoke.py` 可用临时目录及模拟会话验证采集和窗体初始化。
+从源码构建需 Python 3.10+、.NET SDK 8+ 和网络连接。运行 `python Windows/build.py`，输出 build/TokenBar-win-x64.zip。脚本下载并校验固定版本的 Python 嵌入包、tzdata 和编译引用，支持在 Mac 交叉构建。Windows 上运行 `python Windows/smoke.py` 可用临时目录及模拟会话验证采集和窗体初始化，并生成五个仅含模拟数据的界面预览。运行 `swift Assets/windows-icons.swift` 可在 macOS 上重新导出 Windows 所需的图标。
 
 ## macOS 交互
 

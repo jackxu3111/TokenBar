@@ -1,52 +1,89 @@
+using System.Windows.Input;
 using System;
-using System.Drawing;
-using System.Collections.Generic;
 using System.Linq;
-using System.Windows.Forms;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Media;
+using System.Globalization;
 
-namespace TokenBar {
-    sealed class PriceEditor : Form {
-        public string Model { get; private set; }
-        public double[] Values { get; private set; }
-
-        public PriceEditor(Snapshot data, Dictionary<string,double[]> custom) {
-            Text="模型定价 · 美元 / 百万 Token";
-            StartPosition=FormStartPosition.CenterParent;
-            FormBorderStyle=FormBorderStyle.FixedDialog;
-            MinimizeBox=MaximizeBox=false;
-            Font=new Font("Microsoft YaHei UI",9);
-            AutoScaleMode=AutoScaleMode.None;
-            ClientSize=new Size(466,230);
-            var keys=new[]{"*"}.Concat(data.rows.Select(r=>(string)r[2]).Distinct().OrderBy(k=>k)).ToArray();
-            var picker=new ComboBox{Left=18,Top=18,Width=430,DropDownStyle=ComboBoxStyle.DropDownList};
-            picker.Items.AddRange(keys.Select(k=>k=="*"?"未匹配模型 · 统一兜底价格":k).ToArray());
-            Controls.Add(picker);
-            var edits=new NumericUpDown[4];
-            for(int i=0; i<4; i++){
-                Controls.Add(new Label{Left=18+110*i,Top=64,Width=100,Text=new[]{"输入","输出","缓存读取","缓存写入"}[i]});
-                edits[i]=new NumericUpDown{Left=18+110*i,Top=90,Width=100,DecimalPlaces=6,Maximum=1000000,Increment=0.01m};
-                Controls.Add(edits[i]);
-            }
-            var note=new Label{Left=18,Top=126,Width=430,Height=42};
-            Controls.Add(note);
-            picker.SelectedIndexChanged+=(s,e)=>{
-                Model=keys[picker.SelectedIndex];
-                string target;
-                double[] rates;
-                bool own=custom.TryGetValue(Model,out rates);
-                if(!own && !(data.aliases.TryGetValue(Model,out target) && custom.TryGetValue(target,out rates))
-                    && !data.prices.TryGetValue(Model,out rates) && !custom.TryGetValue("*",out rates))
-                    rates=data.prices["*"];
-                for(int i=0;i<4;i++) edits[i].Value=Math.Min(1000000m,(decimal)rates[i]);
-                note.Text=(own?"自定义价":data.prices.ContainsKey(Model)?"参考价":"统一价")+" · 保存后按新价格重算历史，估值不等于实际账单。";
-            };
-            picker.SelectedIndex=0;
-            var reset=new Button{Text="恢复默认",Left=18,Top=179,Width=110,Height=32};
-            reset.Click+=(s,e)=>{Values=null;DialogResult=DialogResult.OK;};
-            var save=new Button{Text="保存单价",Left=337,Top=179,Width=110,Height=32};
-            save.Click+=(s,e)=>{Values=edits.Select(x=>(double)x.Value).ToArray();DialogResult=DialogResult.OK;};
-            Controls.Add(reset);Controls.Add(save);
-            using(var g=CreateGraphics())Scale(new SizeF(g.DpiX/96f,g.DpiY/96f));
+namespace TokenBar
+{
+    sealed partial class Dashboard
+    {
+        string priceKey = "*", query = "";
+        bool missing;
+        string FxText() => prefs.fx > 0 ? $"$1 = ¥{prefs.fx:F4} · {prefs.fxDate}" : "汇率不可用 · 暂显美元";
+        double[] Rate(string key)
+        {
+            if (custom.TryGetValue(key, out var v)) return v;
+            if (data.aliases.TryGetValue(key, out var target) && custom.TryGetValue(target, out v)) return v;
+            if (data.prices.TryGetValue(key, out v)) return v;
+            return key == "*" ? new[] { 0.3, 1.2, 0.006, 0 } : Rate("*");
         }
+        void Prices(Report r)
+        {
+            var p = canvas;
+            Box(p, 17, 53, 528, 230, Soft, 14);
+            TextAt(p, "美元 / 百万 Token", 32, 67, 183, 12, Muted);
+            TextAt(p, prefs.yuan ? FxText() : "保存后重算全部历史", 223, 67, 303, 12, Muted, false, TextAlignment.Right);
+            TextAt(p, priceKey == "*" ? "未匹配模型的统一单价" : priceKey, 32, 94, 495, 16, Ink, true);
+            var fields = new TextBox[4];
+            var current = Rate(priceKey);
+            for (int i = 0; i < 4; i++)
+            {
+                int x = 32 + 126 * i;
+                TextAt(p, new[] { "普通输入", "输出", "缓存读取", "缓存写入" }[i], x, 129, 118, 12, Muted);
+                var edit = fields[i] = Put(p, new TextBox
+                {
+                    Text = current[i].ToString("0.########", CultureInfo.InvariantCulture),
+                    VerticalContentAlignment = VerticalAlignment.Center,
+                    Padding = new Thickness(5, 0, 0, 0)
+                }, x, 149, 115, 28);
+                if (prefs.yuan && prefs.fx > 0)
+                {
+                    var label = TextAt(p, Money(current[i], true), x, 180, 116, 11, Blue);
+                    edit.TextChanged += (s, e) => label.Text = Parse(edit.Text, out var n) ? Money(n, true) : "—";
+                }
+            }
+            var status = TextAt(p, custom.ContainsKey(priceKey) ? "已自定义" : data.prices.ContainsKey(priceKey) ? "参考价" : "统一价", 32, 209, 240, 12, Muted);
+            Chip(p, "恢复默认", 314, 204, 100, () => { custom.Remove(priceKey); Save(true); Render(); });
+            Chip(p, "保存单价", 425, 204, 100, () =>
+            {
+                var values = new double[4];
+                for (int i = 0; i < 4; i++) if (!Parse(fields[i].Text, out values[i])) { status.Text = "请输入有效的非负单价"; return; }
+                custom[priceKey] = values; Save(true); Render();
+            }, true);
+            string note = data.aliases.TryGetValue(priceKey, out var alias) ? "参考 " + alias + " 估算，可单独覆盖。" : "Free 版本按模型参考价计算，统一价仅用于无单独价格的模型。";
+            if (priceKey == "muse-ember" || priceKey == "muse-ember-1.0") note = "单次输入含缓存超过 20 万时整次按 3 倍计价。";
+            TextAt(p, note, 32, 246, 493, 12, Muted);
+            TextAt(p, "模型列表", 19, 299, 144, 14, Ink, true);
+            TextAt(p, "按累计 Token 排序", 338, 299, 202, 12, Muted, false, TextAlignment.Right);
+            var search = Put(p, new TextBox { Text = query, ToolTip = "搜索模型", VerticalContentAlignment = VerticalAlignment.Center, Padding = new Thickness(6, 0, 0, 0) }, 18, 327, 293, 28);
+            var toggle = Put(p, new CheckBox { Content = "无单独价格", IsChecked = missing }, 326, 333, 110, 23);
+            Chip(p, "统一单价", 445, 328, 100, () => { priceKey = "*"; Render(); });
+            var list = Scroll(18, 367, 527, 264);
+            Action reload = () =>
+            {
+                list.Children.Clear();
+                foreach (var pair in r.Models.OrderByDescending(k => k.Value))
+                {
+                    string k = pair.Key;
+                    bool direct = data.prices.ContainsKey(k) || custom.ContainsKey(k);
+                    if (k.IndexOf(query, StringComparison.OrdinalIgnoreCase) < 0 || (missing && direct)) continue;
+                    var row = new Canvas { Height = 32, Cursor = Cursors.Hand, Background = k == priceKey ? Hover : Brushes.Transparent };
+                    TextAt(row, k, 6, 6, 320, 12).ToolTip = k;
+                    TextAt(row, Count(pair.Value), 335, 6, 92, 12, Ink, false, TextAlignment.Right);
+                    TextAt(row, custom.ContainsKey(k) ? "自定义" : direct ? "参考价" : "统一价", 449, 6, 62, 12, Blue);
+                    row.MouseLeftButtonUp += (s, e) => { priceKey = k; Render(); };
+                    list.Children.Add(row);
+                }
+                if (list.Children.Count == 0) list.Children.Add(new TextBlock { Text = "没有匹配的模型", Foreground = Muted });
+            };
+            search.TextChanged += (s, e) => { query = search.Text; reload(); };
+            toggle.Click += (s, e) => { missing = toggle.IsChecked == true; reload(); };
+            reload();
+        }
+        static bool Parse(string raw, out double value) => double.TryParse(raw, NumberStyles.AllowDecimalPoint,
+            CultureInfo.InvariantCulture, out value) && value >= 0 && value < 1e9;
     }
 }
