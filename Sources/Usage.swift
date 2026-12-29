@@ -210,8 +210,7 @@ struct Report {
             let value = r.tokens.reduce(0,+)
             models[r.model,default:0] += value
             guard source.isEmpty || source == r.source else { continue }
-            var rate = prices[r.model] ?? prices["*"]
-            if r.longContext { rate = rate?.map { $0 * 3 } }
+            let rate = prices[r.model] ?? prices["*"]
             if r.day == end { currentDay.add(r,rate:rate) }
             guard projectScope.includes(r.project), agent.isEmpty || agent == r.app else { continue }
             if r.source == "gcp" && r.day > (lastGCPDay ?? "") { lastGCPDay = r.day }

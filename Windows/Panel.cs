@@ -115,7 +115,7 @@ namespace TokenBar
                 else if (agent != null)
                     Chip(p, "‹ " + NameOf(agent), 139, 14, 118, () => { agent = null; group = 0; Render(); });
                 else TextAt(p, prefs.manual ? "已选 " + VisibleAgents().Length + " 个" : "全部智能体", 145, 18, 112, 12, Muted);
-                if (data.rows.Any(r => r.Length > 9 && (string)r[9] == "gcp"))
+                if (HasGcp() || source != "")
                 {
                     var selector = Put(p, new ComboBox
                     {
@@ -148,7 +148,7 @@ namespace TokenBar
             else if (error != "") TextAt(p, error, 18, 393, 182, 11, Brushes.DarkRed).ToolTip = error;
             UpdateTray();
         }
-        void ChangeSource(string next)
+        void ApplySource(string next)
         {
             if (next == source) return;
             if (next == "gcp")
@@ -162,6 +162,11 @@ namespace TokenBar
                 projectScope = null; priorAgentBeforeProject = "";
             }
             source = next;
+        }
+        void ChangeSource(string next)
+        {
+            if (next == source) return;
+            ApplySource(next);
             ValidateFilters();
             Render();
         }
@@ -189,12 +194,15 @@ namespace TokenBar
                 label.FontFamily = new FontFamily("Segoe UI"); label.ToolTip = i == 0 ? t.Tokens.ToString("N0") : values[i];
                 if (values[i].Length > 10) label.FontSize = 18;
             }
-            string split = source == "local" ? "仅本机 · 已排除 GCP 历史" :
-                (source == "" ? "本机 " + Count(t.Tokens - r.GcpTokens) + "    " : "") +
-                (r.GcpTokens > 0 ? "GCP " + Count(r.GcpTokens) : r.LastGcp.HasValue ? "本期 GCP 为 0 · 最近记录 " + r.LastGcp.Value.ToString("yyyy-MM-dd") : "无 GCP 记录");
-            TextAt(p, split, 31, 201, 383, 11, Muted);
-            if (r.LastGcp.HasValue && r.GcpTokens == 0 && (days != 0 || selected.HasValue))
-                Chip(p, "看全部历史", 436, 198, 93, () => { days = 0; selected = null; Render(); }, false, 20);
+            if (HasGcp() || source != "")
+            {
+                string split = source == "local" ? "仅本机 · 已排除 GCP 历史" :
+                    (source == "" ? "本机 " + Count(t.Tokens - r.GcpTokens) + "    " : "") +
+                    (r.GcpTokens > 0 ? "GCP " + Count(r.GcpTokens) : r.LastGcp.HasValue ? "本期 GCP 为 0 · 最近记录 " + r.LastGcp.Value.ToString("yyyy-MM-dd") : "无 GCP 记录");
+                TextAt(p, split, 31, 201, 383, 11, Muted);
+                if (r.LastGcp.HasValue && r.GcpTokens == 0 && (days != 0 || selected.HasValue))
+                    Chip(p, "看全部历史", 436, 198, 93, () => { days = 0; selected = null; Render(); }, false, 20);
+            }
             Box(p, 31, 225, 500, 1, Track, 0);
             TextAt(p, "用量热力图", 31, 238, 92, 14, Ink, true);
             TextAt(p, "近 53 周", 118, 240, 100, 12, Muted);

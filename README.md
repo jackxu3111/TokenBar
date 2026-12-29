@@ -51,14 +51,14 @@ macOS 菜单栏本机用量看板。悬停在菜单栏水晶代币或用量数�
 - 排行默认按 Token 降序，点击表头 `Token` 或 `API 估值` 可切换排序依据，项目榜中「未归类」始终沉底。分段控件在项目、智能体、模型、会话之间切换，日期和智能体筛选同时生效。点击项目行后展示该项目的独立 53 周热力图与内部拆解（底部托盘或菜单栏今日合计保持全局不变）。会话只展示匿名标识，早期汇总缺少会话 ID。
 - Git 仓库与工作目录区分展示：Git 仓库按仓库根目录/远端标识归并，工作目录按启动目录统计（同一目录可能承载多个项目），无目录线索的记录归入未归类。底部状态行显示已识别项目数与已归类 Token 占比。
 - 项目榜可右键具体项目：置顶到顶部 / 取消置顶、上移一位 / 下移一位、自定义名称…、恢复原名。已置顶项目按自定义顺序排在普通项目之前，普通项目仍按 Token 或 API 估值排序，未归类始终沉底；项目图标统一为文件夹，已置顶为蓝色实心图钉。「设置 → 项目管理」可搜索并管理所有项目的自命名与置顶顺序。设置中的「记住自动识别的目录名」用「记住 / 不保留并清除」控制是否缓存自动识别的文件夹名。
-- 设置价格中可按普通输入、输出、缓存读取、缓存写入填写每百万 Token 的美元单价。点保存后重算历史。自定义价优先，其次为 CC Switch 本地参考价，最后是可选统一价。未定价的 Token 在总量中保留，金额标星。相同模型跨供应商合并，移除 Free 后缀，DeepSeek V4.1 Flash 的地区和日期版本共用基础价。估值未考虑阶梯价、套餐或实际优惠。
+- 设置价格中可按普通输入、输出、缓存读取、缓存写入填写每百万 Token 的美元单价。点保存后重算历史。自定义价优先，其次为 CC Switch 本地参考价，最后是统一价。同名模型跨供应商合并，移除 Free 后缀。估值未考虑阶梯价、套餐或实际优惠。
 - 缓存命中率为读取缓存占全部输入的比例。不同工具的用量记录粒度可能为请求、消息或轮次。
 
 ## 数据边界与隐私
 
 原始对话留在本机，统计缓存中包含模型、哈希标识及用量。分享截图时请留意项目名称、用量和会话信息。不要将数据库、日志、凭据或个人配置提交到仓库。
 
-只读使用 ~/.cc-switch/cc-switch.db 的历史汇总、未归档记录与价格表，并在 ~/Library/Application Support/TokenBar/usage.sqlite（Windows 为 `%LOCALAPPDATA%\TokenBar\usage.sqlite`）缓存统计结果、匿名标识与项目归属旁表。`project_labels` 旁表默认只缓存清理后的单级项目短名和类型（Git 仓库 / 工作目录），不写入完整路径、父目录段、用户名、仓库 URL 或对话正文。「设置 → 项目管理」底部「记住自动识别的目录名」选择「不保留并清除」会立即删除该表已缓存的短名并停止写入（本次运行仅在内存中延续已读到的短名，重启后不保留），分组用的匿名项目哈希标识不受影响。自定义名称与置顶顺序只存本地偏好，不写入 `usage.sqlite`。项目归属依赖近期日志中的目录线索，本版不做压缩归档（如 `.zst`）全历史回填或云端项目重导。自定义价在 local.jack.TokenBar 的 UserDefaults。不复制对话正文。首次导入后可退出 CC Switch。
+只读使用 ~/.cc-switch/cc-switch.db 的历史汇总、未归档记录与价格表，并在 ~/Library/Application Support/TokenBar/usage.sqlite（Windows 为 `%LOCALAPPDATA%\TokenBar\usage.sqlite`）缓存统计结果、匿名标识与项目归属旁表。`project_labels` 旁表默认只缓存清理后的单级项目短名和类型（Git 仓库 / 工作目录），不写入完整路径、父目录段、用户名、仓库 URL 或对话正文。「设置 → 项目管理」底部「记住自动识别的目录名」选择「不保留并清除」会立即删除该表已缓存的短名并停止写入（本次运行仅在内存中延续已读到的短名，重启后不保留），分组用的匿名项目哈希标识不受影响。自定义名称与置顶顺序只存本地偏好，不写入 `usage.sqlite`。项目归属依赖近期日志中的目录线索，本版不做压缩归档（如 `.zst`）全历史回填或云端项目重导。macOS 自定义价和偏好保存在 `org.tokenbar.TokenBar` 的 UserDefaults 中。自构建号 3 起使用新 Bundle ID，从早期预览版升级时请重新设置偏好（含「记住自动识别的目录名」开关）、登录项、自定义名称、置顶顺序和自定义价。原有用量数据库路径不变。不复制对话正文。首次导入后可退出 CC Switch。
 按来源取历史最新时间作为分界，增量读取 Codex token_usage_record、Claude Code、OpenCode session_message、Antigravity transcript_full、CodeBuddy、Copilot、Grok usage.json、Gemini CLI 和兼容格式的 WorkBuddy。Claude Desktop 和 ZCode 仅有导入数据。无用量字段、已删除且未归档、云端或其他格式的会话无法还原。晚到的旧时间戳、同秒记录或软件格式变化可能导致遗漏。有时间戳的数据按所选统计时区换日，旧日汇总保留原始日期。
 
 ## 图标
@@ -82,31 +82,25 @@ Antigravity 与 OpenCode 使用官网原始图标 https://antigravity.google/ass
 
 布局参考 [CodexBar](https://github.com/steipete/CodexBar) 的顶部工具切换、[Syrtis](https://github.com/Nanako0129/Syrtis) 的概览和排行，以及 [AI Usage Bar](https://github.com/PerthTheIamCat/ai-usage-bar) 的同步状态区。
 
-## GCP 历史快照与 Claude Code 备份
+## 发行包与隐私检查
 
-顶部来源菜单默认合并本机和 GCP。选择「GCP 历史」自动显示全部历史和模型分布，切回时恢复原时间范围。本地备份部分只读 ~/Claude-Backup/按项目分类/会话来源索引.csv 中原路径包含 /projects/-home-dev-projects- 的主会话，按归档 SHA-256 校验。输入历史、无用量会话和合成消息不参与统计。备份按会话 ID 与消息 ID 的组合去重，与本机有同一标识的明细优先归本机。早期本机汇总无 ID，无法逐条校验。统计缓存只存匿名标识、时间、模型和用量。校验失败沿用上次有效缓存并提示。更新索引和对应归档后刷新即可，无需联网，不自动连接 GCP。
+macOS 执行 `./build.sh --zip` 生成 `build/TokenBar.zip`，Windows 构建脚本自动生成 `build/TokenBar-win-x64.zip`。两端仅打包新构建的应用目录，ZIP 条目使用固定时间 1980-01-01 和统一权限，不写入 UID、GID 或扩展属性。手动使用 `zip -X` 时还需单独统一文件时间，并从空白归档开始。发布前请解压检查可执行权限和签名，勿上传整个 build 目录、个人配置或真实数据截图。
 
-服务器部分使用 gcp_export.py 经 SSH 标准输入只读汇总 Claude Code 和 Antigravity，匿名 JSON 通过 import_gcp.py 导入本机 usage.sqlite 的 gcp_remote 表。重复导入按智能体、会话和消息或步骤的组合哈希更新，保留旧快照独有记录，合并备份时同一标识只计一次。此为手动快照，不自动访问服务器。云机停机后可查看历史。时间按所选统计时区换算。
+## GCP 历史快照与可选目录
+
+顶部来源菜单默认合并本机和 GCP。选择「GCP 历史」自动显示全部历史和模型分布，切回时恢复原时间范围。
+
+两端默认只扫描标准客户端目录。可通过环境变量（启动应用前设置，需由应用进程继承）或可选的只读配置文件 `<数据目录>/sources.json`（macOS 为 `~/Library/Application Support/TokenBar/sources.json`，Windows 为 `%LOCALAPPDATA%\TokenBar\sources.json`）指定额外本地绝对路径；环境变量优先（显式空字符串可关闭），配置文件不存在时静默跳过。
+
+- `TOKENBAR_AGY_DIR`（或 `sources.json` 的 `agy_dir`）指定额外的 Antigravity 配置目录，读取其下 `*/brain/*/.system_generated/logs/` 的完整日志与分块及对应的 `conversation_summaries.db`。关闭后停止扫描额外目录，已缓存的本地用量仍会保留。
+- `TOKENBAR_ARCHIVE_INDEX`（或 `sources.json` 的 `archive_index`）指定 UTF-8 CSV 文件，首行为 `path,sha256`（可选列 `project` 用于项目归属）。每行对应一份选定的 Claude Code 主会话归档，填写相对于索引目录的 JSONL 文件路径和文件内容的 SHA-256 十六进制摘要。仅接受目录内的文件，校验失败时提示并沿用同一索引上次的有效缓存。旧版备份需按新格式建立索引。取消变量或切换索引后，旧归档及其项目证据不再计入 GCP，已手动导入的服务器快照仍可用。
+
+备份按会话 ID 与消息 ID 的组合去重，与本机有同一标识的明细优先归本机。早期本机汇总无 ID，无法逐条校验。统计缓存只存哈希标识、时间、模型和用量。请将归档与索引留在仓库外。
+
+服务器部分使用 gcp_export.py 经 SSH 标准输入只读汇总 Claude Code 和 Antigravity，含时间、模型、用量和哈希标识的 JSON 通过 import_gcp.py 导入本机 usage.sqlite 的 gcp_remote 表。重复导入按智能体、会话和消息或步骤的组合哈希更新，保留旧快照独有记录，合并备份时同一标识只计一次。此为手动快照，不自动访问服务器。云机停机后可查看历史。时间按所选统计时区换算。
 
 ## 模型估值规则
 
-smart 和 smart:high 参考 Claude Opus 5.5，router 参考 Claude Sonnet 4.6。别名单独覆盖优先于目标模型的手动价格。gpt-reserve 按 GPT-5.6 Luna 基础价。mai-code-2-flash 按 GitHub Copilot 促销价（2027-05-17 到期，届时需复核）。以上无独立写入价格的模型，缓存写入按普通输入估算。codex-auto-review 对标 GPT-5.6 Luna，big-pickle 对标 DeepSeek V4 Pro，仅用于估值。
+定价优先采用模型的自定义价，其次使用 CC Switch 中的精确非零价格。未命中时，按常见日期、推理等级或版本格式查找基础模型，命中后可在定价页查看参考关系。基础模型的手动定价会应用于这些别名，单独设置的别名价格优先。模型分组保持独立。
 
-muse-ember 和 muse-ember-1.0 按 Meta Ember 1.0 估算。用 OpenCode 原始请求与日汇总核对，输入含缓存超过 200,000 时整次费用乘三。缺少可核对的请求明细时使用基础价并提示。手动修改的是基础单价。所有估值按当前规则回算历史。
-
-## 别名与付费参考价（2026-12-28）
-
-保留原始统计分组，定价时优先采用手动覆盖、明确对标和精确非零价格。对 Claude、GPT、Gemini 的常见日期或推理等级后缀逐层查找，只有命中价格表才采用。Claude 的 4.6 等版本号可匹配 4-6。Gemini 的 task、tiered 和 auto 变体按对应基础名估算。orchestrator-argon 参考 Gemini 4 Argon，GCP 的 Flash Worker 和 Pro Orchestrator 分别参考 Gemini 3.8 Flash 与 Gemini 3.1 Pro Preview，未确认实际底层型号。模型定价页显示参考关系。
-
-下表均为每百万 Token 美元价格。未公布的缓存写入以输入价估算，K-EXAONE 的缓存读取也按输入估算。这些价格用于历史估值，不自动联网更新。
-
-| 标识 | 输入 | 缓存读 | 输出 | 来源 |
-|---|---:|---:|---:|---|
-| k-exaone_v2.5 | 0.12 | 0.12 | 0.62 | [Core.Today 近似美元价](https://console.core.today/en/docs/models/k-exaone_v2.5)，[LG 免费 API](https://www.lgresearch.ai/news/view?seq=754) |
-| inkling-2-small | 0.30 | 0.03 | 1 | [Tinker](https://thinkingmachines.ai/tinker/pricing/) |
-| nemotron-3.5-lightning | 0.05 | 0.01 | 0.16 | [OpenRouter API 快照](https://openrouter.ai/api/v1/models) |
-| nemotron-3.5-super-vl | 0.15 | 0.02 | 0.50 | [OpenCode](https://opencode.ai/docs/console/models) |
-| glm-5.2-maas | 1.40 | 0.14 | 4.40 | [Google Cloud](https://cloud.google.com/model-garden/partner-models/pricing) |
-| beam | 0.125 | 0.015 | 0.40 | [Beam 1.0 映射](https://github.com/anomalyco/opencode/issues/67639) 与 [OpenRouter API 快照](https://openrouter.ai/api/v1/models) |
-
-unknown、balanced-model、fast-model、flint-40b、iceman 未确认对应的付费单价。默认按 DeepSeek V4 Flash 统一估算。单独价格优先，手动设置统一价后可用「恢复默认」重新跟随 DeepSeek V4 Flash。
+未匹配的模型默认按每百万 Token 普通输入 0.30、输出 1.20、缓存读取 0.006、缓存写入 0 美元估算。在定价页可修改统一单价或为具体模型定价。「恢复默认」会移除相应的手动覆盖。新版取消了特定渠道的内置映射、促销价和长上下文倍率，升级后历史估值可能变化，Token 数不受定价规则影响。

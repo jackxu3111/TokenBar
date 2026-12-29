@@ -41,8 +41,7 @@ def digest(value):
 
 def normalize(model):
     name = (model or 'unknown').lower().split('/')[-1]
-    name = re.sub(r'[-:]free$|@\d+k$', '', name)
-    return re.sub(r'^deepseek-v4\.1-flash(?:-sg|-\d{4})?$', 'deepseek-v4.1-flash', name)
+    return re.sub(r'[-:]free$|@\d+k$', '', name)
 
 
 def history(observe=None):
@@ -105,16 +104,70 @@ def event(app, x, path):
         return when,u['accounting']['sourceSessionId'],x['id'],u['model'],max(0,u['inputTokens']-read-write),u['outputTokens'],read,write
 
 
-def files():
+_UNSET = object()
+
+
+def _load_sources_config(warnings_set=None):
+    config = ROOT / 'sources.json'
+    if not config.is_file():
+        return {}
+    try:
+        data = json.loads(config.read_text(encoding='utf-8'))
+        if not isinstance(data, dict):
+            raise ValueError('sources.json must be an object')
+        return data
+    except (OSError, ValueError):
+        if warnings_set is not None:
+            warnings_set.add('sources.json 格式无效')
+        return {}
+
+
+def _validate_local_abs_path(raw, warning_text, warnings_set=None):
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        if warnings_set is not None:
+            warnings_set.add(warning_text)
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    normalized = text.replace('\\', '/')
+    if normalized.startswith(('//', '/net/', '/Network/')) or not Path(text).is_absolute():
+        if warnings_set is not None:
+            warnings_set.add(warning_text)
+        return None
+    return Path(text)
+
+
+def resolve_agy_dir(warnings_set=None, config=None):
+    warn = warnings if warnings_set is None else warnings_set
+    if 'TOKENBAR_AGY_DIR' in os.environ:
+        return _validate_local_abs_path(os.environ['TOKENBAR_AGY_DIR'], 'Antigravity 额外目录需使用绝对路径', warn)
+    cfg = _load_sources_config(warn) if config is None else config
+    return _validate_local_abs_path(cfg.get('agy_dir'), 'Antigravity 额外目录需使用绝对路径', warn)
+
+
+def resolve_archive_index(warnings_set=None, config=None):
+    warn = warnings if warnings_set is None else warnings_set
+    if 'TOKENBAR_ARCHIVE_INDEX' in os.environ:
+        return _validate_local_abs_path(os.environ['TOKENBAR_ARCHIVE_INDEX'], 'GCP 备份索引需使用绝对路径', warn)
+    cfg = _load_sources_config(warn) if config is None else config
+    return _validate_local_abs_path(cfg.get('archive_index'), 'GCP 备份索引需使用绝对路径', warn)
+
+
+def files(extra_agy=_UNSET):
     for app, pattern in [('codex','.codex/*sessions/*/*/*/*.jsonl'),('codex','.codex/*sessions/*.jsonl'),
                          ('claude','.claude/projects/**/*.jsonl'),('codebuddy','.codebuddy/projects/**/*.jsonl'),
                          ('workbuddy','.workbuddy-ai/projects/**/*.jsonl'),('copilot','.copilot/session-state/*/events.jsonl'),
                          ('gemini','.gemini/tmp/*/chats/session-*.jsonl'),('grokbuild','.grok/sessions/*/*/usage.json')]:
         for path in HOME.glob(pattern):
             yield app,path
-    support = (Path(os.environ.get('APPDATA', HOME / 'AppData/Roaming'))
-               if sys.platform == 'win32' else HOME / 'Library/Application Support')
-    for root, pattern in [(HOME, '.gemini/antigravity*/brain/*'), (support, 'orca/agy-sessions/*/brain/*')]:
+    roots = [(HOME, '.gemini/antigravity*/brain/*')]
+    extra = resolve_agy_dir() if extra_agy is _UNSET else extra_agy
+    if extra is not None:
+        roots.append((extra, '*/brain/*'))
+    for root, pattern in roots:
         for folder in root.glob(pattern):
             log = folder/'.system_generated/logs'
             for path in [log/'transcript_full.jsonl', *log.glob('chunks/transcript_full/*.jsonl')]:
@@ -122,7 +175,7 @@ def files():
                     yield 'agy',path
 
 
-def scan(db, cut, pending):
+def scan(db, cut, pending, extra_agy=_UNSET):
     detected = set()
     def add(app, when, session, key, model, *nums):
         t = stamp(when)
@@ -131,7 +184,7 @@ def scan(db, cut, pending):
         pending['tail'].append((digest(f'{app}:{session}:{key}'),t,app,normalize(model),
                                 digest(str(session)),*[int(n or 0) for n in nums]))
 
-    for app,path in files():
+    for app,path in files(extra_agy=extra_agy):
         try:
             stat = path.stat()
             if stat.st_size:
@@ -184,32 +237,51 @@ def create_remote_table(db):
     db.execute("create table if not exists gcp_remote(id primary key,t,sid,model,i,o,r,w,app)")
 
 
-def read_backup(db):
-    # This archive predates the CC Switch cutoff. Never apply the live-log cursor here.
-    root = HOME / 'Claude-Backup/按项目分类'
-    index = root / '会话来源索引.csv'
+def read_backup(db, index=_UNSET):
+    # Only reuse cached data from the explicitly selected index.
     db.execute('create table if not exists gcp_cache(id integer primary key, signature text, data text)')
-    cached = db.execute('select signature,data from gcp_cache where id=1').fetchone()
-    events = json.loads(cached[1]) if cached else {}
-    update = None
     create_remote_table(db)
+    selected = resolve_archive_index() if index is _UNSET else index
+    if selected is None:
+        return {}, None, None
+    root = selected.parent
+    prefix = digest(str(selected)) + ':'
+    cached = db.execute('select signature,data from gcp_cache where id=1 and signature like ?', (prefix+'%',)).fetchone()
     try:
-        with index.open(encoding='utf-8-sig',newline='') as stream:
-            paths = {row['归档相对路径']:row['归档SHA-256'].lower() for row in csv.DictReader(stream)
-                     if row['类别']=='主会话' and '/projects/-home-dev-projects-' in row['原始路径']}
-        files = []
-        for name,checksum in sorted(paths.items()):
-            if ntpath.splitdrive(name)[0] or name.startswith(('/', '\\')):
+        with selected.open(encoding='utf-8-sig',newline='') as stream:
+            reader = csv.DictReader(stream, strict=True)
+            fields = set(reader.fieldnames or ())
+            if not {'path', 'sha256'}.issubset(fields):
+                raise ValueError('invalid archive index')
+            entries = {}
+            for row in reader:
+                name = row['path']
+                checksum = row['sha256'].lower()
+                proj = (row.get('project') or '').strip() if 'project' in fields else ''
+                if name in entries:
+                    old_sum, old_proj = entries[name]
+                    if old_sum != checksum:
+                        raise ValueError('conflicting archive checksum')
+                    if old_proj != proj:
+                        proj = ''
+                entries[name] = (checksum, proj)
+        if not entries:
+            raise ValueError('empty archive index')
+        file_list = []
+        root_resolved = root.resolve()
+        for name, (checksum, proj) in sorted(entries.items()):
+            if ntpath.splitdrive(name)[0] or name.startswith(('/', '\\')) or Path(name).is_absolute():
                 raise ValueError('unexpected backup path')
             path = (root/name).resolve()
-            if root.resolve() not in path.parents or path.suffix != '.jsonl':
+            if root_resolved not in path.parents or path.suffix != '.jsonl':
                 raise ValueError('unexpected backup path')
             st = path.stat()
-            files.append((path,checksum,st.st_size,st.st_mtime_ns))
-        signature = digest(str(files))
-        if not cached or cached[0] != signature:
+            file_list.append((path, checksum, st.st_size, st.st_mtime_ns, proj))
+        usage_sig = prefix + digest(str([(str(p), c, sz, mt) for p, c, sz, mt, _ in file_list]))
+        proj_sig = prefix + digest(str([(str(p), c, sz, mt, proj) for p, c, sz, mt, proj in file_list]))
+        if not cached or cached[0] != usage_sig:
             fresh = {}
-            for path,checksum,*_ in files:
+            for path, checksum, *_ in file_list:
                 raw = path.read_bytes()
                 if hashlib.sha256(raw).hexdigest() != checksum:
                     raise ValueError('archive checksum mismatch')
@@ -232,20 +304,31 @@ def read_backup(db):
                         fresh[token_id] = row
             if cached and not fresh:
                 raise ValueError('empty archive')
-            update = (signature,json.dumps(fresh))
+            update = (usage_sig, json.dumps(fresh))
             events = fresh
-    except FileNotFoundError:
-        if cached or index.is_file():
-            warnings.add("GCP 备份文件缺失")
-    except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError):
+        else:
+            update = None
+            events = json.loads(cached[1])
+        return events, update, dict(prefix=prefix, usage_sig=usage_sig, proj_sig=proj_sig, files=file_list, failed=False)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError, RuntimeError, csv.Error):
         warnings.add('GCP 备份校验失败' + ('，显示缓存' if cached else ''))
-    return events, update
+        return (json.loads(cached[1]) if cached else {}, None,
+                dict(prefix=prefix, usage_sig=cached[0] if cached else '', proj_sig='', files=None, failed=True))
+
+
+def archive_events(db, index):
+    events, update, _ = read_backup(db, index)
+    if update:
+        db.execute('insert or replace into gcp_cache values(1,?,?)', update)
+    return events
 
 
 def backup_rows(db, seen, zone=None, prepared=None, evidence=None):
-    events, update = read_backup(db) if prepared is None else prepared
+    raw = read_backup(db) if prepared is None else prepared
+    events, update = raw[0], raw[1]
     if update:
         db.execute('insert or replace into gcp_cache values(1,?,?)', update)
+    events = {k: list(v) for k, v in events.items()}
     excluded = set(seen)
     excluded.update(key for key, in db.execute("select id from tail where app in ('claude','agy')"))
     for row in events.values():
@@ -271,93 +354,8 @@ def backup_rows(db, seen, zone=None, prepared=None, evidence=None):
     return [[*group,*counts,'gcp'] for group,counts in grouped.items()]
 
 
-MUSE = {'muse-ember', 'muse-ember-1.0'}
-
-
-def muse_buckets(zone):
-    buckets = {}
-    if OC.exists():
-        try:
-            with closing(readonly(OC)) as db:
-                for timestamp,sid,model,payload in db.execute("""
-                    select time_created/1000,session_id,
-                        json_extract(data,'$.model.id'),json_extract(data,'$.tokens')
-                    from session_message where type in ('assistant','compaction')
-                    and json_extract(data,'$.model.id') like '%muse-ember%'
-                    and json_type(data,'$.tokens')='object'"""):
-                    u = json.loads(payload)
-                    cache = u.get('cache') or {}
-                    nums = [u['input'], u['output']+u.get('reasoning',0), cache.get('read',0), cache.get('write',0)]
-                    if not any(nums):
-                        continue
-                    long = nums[0]+nums[2]+nums[3] > 200000
-                    for session in ('',digest(sid)):
-                        day = dt.datetime.fromtimestamp(timestamp,zone if session else None).date().isoformat()
-                        pair = buckets.setdefault((day,normalize(model),session),[[0]*5,[0]*5])
-                        for n,v in enumerate([1,*nums]):
-                            pair[long][n] += v
-        except (sqlite3.Error,KeyError,ValueError,TypeError):
-            buckets.clear()
-    return buckets
-
-
-def muse_tiers(rows, zone=None, buckets=None):
-    """Reconcile per-request thresholds against archived totals without adding any usage."""
-    if buckets is None:
-        buckets = muse_buckets(zone)
-    result = []
-    for r in rows:
-        if r[1] != 'opencode' or r[2] not in MUSE:
-            result.append(r)
-            continue
-        tiers = buckets.get((r[0],r[2],r[3]))
-        if tiers and [a+b for a,b in zip(*tiers)] == list(r[4:9]):
-            for long,nums in enumerate(tiers):
-                if nums[0]:
-                    result.append([*r[:4],*nums,'local',bool(long)])
-        else:
-            if r[5]+r[7]+r[8] > 200000 and r[4] > 1:
-                warnings.add('Muse 部分历史缺明细，按基础价估算')
-            result.append([*r[:9],'local',r[4] == 1 and r[5]+r[7]+r[8] > 200000])
-    return result
-
-
-def reference_prices(prices):
-    rates = {model:prices.get(target) or fallback for model,target,fallback in (
-        ('codex-auto-review','gpt-5.6-luna',[0.2,1.2,0.02,0.25]),
-        ('big-pickle','deepseek-v4-pro',[1.32,3.96,0.044,0]),
-        ('smart','claude-opus-5-5',[4,20,0.2,5]),
-        ('smart:high','claude-opus-5-5',[4,20,0.2,5]),
-        ('router','claude-sonnet-4-6',[3,15,0.3,3.75]))}
-    rates.update({'gpt-reserve':[0.2,1.2,0.02,0.2],
-                  'mai-code-2-flash':[0.05,0.25,0.005,0.05]})
-    for name in MUSE:
-        rates[name] = [0.1,0.5,0.004,0.1]
-    return rates
-
-
-# Explicit comparisons are valuation choices, not claims about model identity.
-COMPARISONS = {
-    'codex-auto-review':'gpt-5.6-luna', 'big-pickle':'deepseek-v4-pro',
-    'smart':'claude-opus-5-5', 'smart:high':'claude-opus-5-5', 'router':'claude-sonnet-4-6',
-}
-ALIASES = {
-    'orchestrator-argon':'gemini-4-argon',
-    'gemini-3.1-pro':'gemini-3.1-pro-preview',
-    'gemini-flash-worker-agy':'gemini-3.8-flash',
-    'gemini-pro-orchestrator-g1-pro':'gemini-3.1-pro-preview',
-    'claude-haiku-4-5':'claude-haiku-4-5-20251001',
-}
-
-# USD per million: input, output, cache read, cache write.
-PUBLIC_RATES = {
-    'k-exaone_v2.5': [0.12,0.62,0.12,0.12],
-    'inkling-2-small': [0.30,1,0.03,0.30],
-    'nemotron-3.5-lightning': [0.05,0.16,0.01,0.05],
-    'nemotron-3.5-super-vl': [0.15,0.50,0.02,0.15],
-    'glm-5.2-maas': [1.40,4.40,0.14,1.40],
-    'beam': [0.125,0.40,0.015,0.125],
-}
+# USD per million tokens: input, output, cache read, cache write.
+DEFAULT_RATE = [0.30, 1.20, 0.006, 0]
 
 
 def price_candidates(name):
@@ -366,8 +364,6 @@ def price_candidates(name):
         name = name[5:]
         yield name
     while True:
-        if name in ALIASES:
-            yield ALIASES[name]
         if name.startswith('claude-'):
             canonical = re.sub(r'^(claude-(?:haiku|sonnet|opus)-\d+)\.(\d+)', r'\1-\2', name)
             if canonical != name:
@@ -386,15 +382,10 @@ def price_candidates(name):
 
 
 def resolve_prices(models, prices):
-    references = reference_prices(prices)
-    rates, aliases = {}, dict(COMPARISONS)
+    rates, aliases = {}, {}
     for model in set(models):
-        if model in references:
-            rates[model] = references[model]
-        elif any(prices.get(model, [])):
+        if any(prices.get(model, [])):
             rates[model] = prices[model]
-        elif model in PUBLIC_RATES:
-            rates[model] = PUBLIC_RATES[model]
         else:
             for base in price_candidates(model):
                 if any(prices.get(base, [])):
@@ -439,10 +430,14 @@ def snapshot(db, zone, labels):
             db.execute('delete from project_labels')
             if db.execute("select 1 from sqlite_master where type='table' and name='project_meta_state'").fetchone():
                 db.execute('update project_meta_state set labels_enabled=0')
+    config = _load_sources_config(warnings)
+    extra_agy = resolve_agy_dir(warnings, config)
+    archive_index = resolve_archive_index(warnings, config)
+    prepared = read_backup(db, archive_index)
     meta = observed = None
     try:
         projects = load_projects()
-        meta = projects.Metadata(db, HOME, OC, labels, warnings)
+        meta = projects.Metadata(db, HOME, OC, labels, warnings, extra_agy=extra_agy, archive=prepared[2])
     except Exception:
         warnings.add('项目元数据不可用')
 
@@ -474,12 +469,7 @@ def snapshot(db, zone, labels):
 
     # Read external files before taking the cache write lock.
     pending = {'tail': [], 'scanned': []}
-    detected = scan(db, cut, pending)
-    prepared = read_backup(db)
-    has_muse = (any(r[1]=='opencode' and r[2] in MUSE for r in rows)
-                or any(r[2]=='opencode' and r[3] in MUSE for r in pending['tail'])
-                or db.execute("select 1 from tail where app='opencode' and model in (?,?) limit 1", tuple(MUSE)).fetchone())
-    buckets = muse_buckets(zone) if has_muse else {}
+    detected = scan(db, cut, pending, extra_agy=extra_agy)
     gcp, catalog = [], {}
     with db:
         db.execute('begin immediate')
@@ -496,9 +486,9 @@ def snapshot(db, zone, labels):
         rows.extend(backup_rows(db,seen,zone,prepared,gcp))
         tail = db.execute('select id,t,app,model,sid,i,o,r,w from tail').fetchall()
         tail_rows = group_days(((t,a,m,s,1,*v) for _,t,a,m,s,*v in tail),zone)
-        rows = muse_tiers(rows,zone,buckets)
+        rows = [[*r[:9], r[9] if len(r)>9 else 'local', False] for r in rows]
         tail_start = len(rows)
-        rows.extend(muse_tiers(tail_rows, zone, buckets))
+        rows.extend([*r[:9], 'local', False] for r in tail_rows)
         if meta is not None:
             db.execute('savepoint attribution')
             try:
@@ -512,12 +502,10 @@ def snapshot(db, zone, labels):
                 meta = None
             db.execute('release attribution')
         if meta is None:
-            rows = [[*r[:9],r[9] if len(r)>9 else 'local',bool(r[10]) if len(r)>10 else False,''] for r in rows]
+            rows = [[*r[:9],r[9] if len(r)>9 else 'local',False,''] for r in rows]
     rates,aliases=resolve_prices((r[2] for r in rows), prices)
     # Keep fallback separate so unmatched models remain identifiable in Pricing.
-    flash = prices.get('deepseek-v4-flash') or []
-    rates['*'] = flash if len(flash) == 4 and any(flash) else [0.30,1.20,0.006,0]
-    aliases['*'] = 'deepseek-v4-flash'
+    rates['*'] = DEFAULT_RATE
     now = dt.datetime.now(zone)
     print(json.dumps(dict(clock=now.strftime("%H:%M:%S"), today=now.date().isoformat(),
                           rows=rows, projects=catalog, detected=detected, prices=rates, aliases=aliases,

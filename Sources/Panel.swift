@@ -20,7 +20,7 @@ struct Panel: View {
                     }
                 }
                 Spacer(minLength: 0).layoutPriority(-1)
-                if !store.settings && !store.pricing && (store.source == "gcp" || store.snapshot.rows.contains { $0.source == "gcp" }) {
+                if !store.settings && !store.pricing && (store.source == "gcp" || store.hasGCP) {
                     Picker("来源", selection: $store.source) {
                         Text("全部来源").tag("")
                         Text("仅本机").tag("local")

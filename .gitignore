@@ -12,3 +12,7 @@ __pycache__/
 .vs/
 bin/
 obj/
+snapshot.json
+prices.json
+options.json
+index.csv

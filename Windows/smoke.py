@@ -11,7 +11,7 @@ app = Path(__file__).resolve().parents[1] / 'build/TokenBar-win-x64'
 with tempfile.TemporaryDirectory() as temp:
     root = Path(temp)
     env = dict(os.environ, USERPROFILE=temp, LOCALAPPDATA=str(root / 'Local'),
-               APPDATA=str(root / 'Roaming'), HOME=temp)
+               APPDATA=str(root / 'Roaming'), HOME=temp, TOKENBAR_ARCHIVE_INDEX='', TOKENBAR_AGY_DIR='')
     # Keep cwd outside system Temp so project path normalization accepts it.
     project_dir = app / 'smoke-fixture-repo'
     if project_dir.exists():

@@ -204,6 +204,10 @@ import SwiftUI
 
     var updated: Date?
     var error = ""
+    var hasGCP: Bool { snapshot.rows.contains { $0.source == "gcp" } }
+    private func reconcileSource() {
+        if !hasGCP && !source.isEmpty { source = "" }
+    }
     var source = "" {
         didSet {
             guard source != oldValue else { return }
@@ -315,7 +319,7 @@ import SwiftUI
         try await Task.detached(priority:.utility) {
                 let p = Process(), pipe = Pipe()
                 p.executableURL = URL(fileURLWithPath:"/usr/bin/python3")
-                p.arguments = ["-I",script.path,target.identifier] + (persistProjectLabels ? [] : ["--no-project-labels"])
+                p.arguments = ["-IB",script.path,target.identifier] + (persistProjectLabels ? [] : ["--no-project-labels"])
                 p.standardOutput = pipe
                 try p.run()
                 let data = pipe.fileHandleForReading.readDataToEndOfFile()
@@ -359,6 +363,7 @@ import SwiftUI
             if !persist { restoreMemoryLabels(in: &loaded) }
             snapshot = loaded
             zone = target
+            reconcileSource()
             validateFilters()
             updated = .now
             error = snapshot.warnings.isEmpty ? "" : "部分记录异常 " + snapshot.warnings.joined(separator:", ")

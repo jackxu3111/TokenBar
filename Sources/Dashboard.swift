@@ -52,24 +52,26 @@ struct Dashboard: View {
                     Metric(label: "用量记录", value: store.countStyle.records(total.requests), size: 18)
                     Metric(label: "缓存命中率", value: total.hit, size: 18)
                 }
-                HStack(spacing: 8) {
-                    if store.source != "gcp" {
-                        Text("本机 \(store.countStyle.tokens(total.tokens - report.gcpTokens))")
-                    }
-                    if store.source == "local" {
-                        Text("·  已排除 GCP 历史")
-                    } else if report.gcpTokens > 0 {
-                        Text("GCP \(store.countStyle.tokens(report.gcpTokens))").foregroundStyle(Color.ink)
-                    } else if let latest = report.lastGCPDay {
-                        Text("·  本期 GCP 为 0，最近记录 \(latest)")
-                    } else {
-                        Text("·  所选智能体无 GCP 记录")
-                    }
-                    Spacer()
-                    if report.lastGCPDay != nil && report.gcpTokens == 0 && (store.days != 0 || !store.selected.isEmpty) {
-                        Button("看全部历史") { store.days = 0; store.selected = "" }.buttonStyle(.borderless)
-                    }
-                }.font(.caption).foregroundStyle(.secondary).monospacedDigit().frame(height: 14).padding(.top, -6)
+                if store.hasGCP || !store.source.isEmpty {
+                    HStack(spacing: 8) {
+                        if store.source != "gcp" {
+                            Text("本机 \(store.countStyle.tokens(total.tokens - report.gcpTokens))")
+                        }
+                        if store.source == "local" {
+                            Text("·  已排除 GCP 历史")
+                        } else if report.gcpTokens > 0 {
+                            Text("GCP \(store.countStyle.tokens(report.gcpTokens))").foregroundStyle(Color.ink)
+                        } else if let latest = report.lastGCPDay {
+                            Text("·  本期 GCP 为 0，最近记录 \(latest)")
+                        } else {
+                            Text("·  所选智能体无 GCP 记录")
+                        }
+                        Spacer()
+                        if report.lastGCPDay != nil && report.gcpTokens == 0 && (store.days != 0 || !store.selected.isEmpty) {
+                            Button("看全部历史") { store.days = 0; store.selected = "" }.buttonStyle(.borderless)
+                        }
+                    }.font(.caption).foregroundStyle(.secondary).monospacedDigit().frame(height: 14).padding(.top, -6)
+                }
                 Divider()
                 Heatmap(calendar: store.calendar, fx: store.fx, countStyle: store.countStyle, daily: report.daily, selected: $store.selected)
             }

@@ -88,6 +88,7 @@ namespace TokenBar
             data.projects = merged;
             return new Report(data, Today, days, selected, agent, group, custom, source, Included, projectScope, sortByCost);
         }
+        bool HasGcp() => data.rows.Any(r => r.Length > 9 && (string)r[9] == "gcp");
         string[] Available() => data.rows.Select(r => (string)r[1]).Concat(data.detected).Distinct().ToArray();
         string[] VisibleAgents()
         {
@@ -342,6 +343,7 @@ namespace TokenBar
                     poll.Interval = TimeSpan.FromSeconds(Math.Min(120, Math.Max(1, 86401 - time.TotalSeconds)));
                 }
                 prefs.order = prefs.order.Concat(Available().OrderBy(k => k)).Distinct().ToList();
+                if (!HasGcp() && source != "") ApplySource("");
                 ValidateFilters();
                 error = data.warnings.Length > 0 ? "部分日志异常 · " + String.Join(", ", data.warnings) : "";
                 UpdateTray();

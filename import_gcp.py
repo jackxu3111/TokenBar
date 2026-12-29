@@ -23,8 +23,9 @@ def merge(db, data):
     with db:
         collect.create_remote_table(db)
         db.executemany("""insert into gcp_remote values(?,?,?,?,?,?,?,?,?)
-            on conflict(id) do update set t=excluded.t, i=excluded.i, o=excluded.o,
-            r=excluded.r, w=excluded.w where excluded.t>=gcp_remote.t""",rows)
+            on conflict(id) do update set t=excluded.t, model=excluded.model, i=excluded.i, o=excluded.o,
+            r=excluded.r, w=excluded.w
+            where excluded.t>=gcp_remote.t and gcp_remote.sid=excluded.sid and gcp_remote.app=excluded.app""",rows)
         print('GCP usage records:', db.execute('select count(*) from gcp_remote').fetchone()[0])
 
 

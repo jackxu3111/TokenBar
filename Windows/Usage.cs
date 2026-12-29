@@ -126,14 +126,13 @@ namespace TokenBar
         public void Add(object[] row, double[] prices)
         {
             Records += Convert.ToInt64(row[4]);
-            var multiplier = row.Length > 10 && Convert.ToBoolean(row[10]) ? 3 : 1;
             for (int i = 0; i < 4; i++)
             {
                 long n = Convert.ToInt64(row[5 + i]);
                 Tokens += n;
                 if (i != 1) Input += n;
                 if (i == 2) Cached += n;
-                Cost += n * prices[i] * multiplier / 1000000.0;
+                Cost += n * prices[i] / 1000000.0;
             }
         }
     }
@@ -172,7 +171,7 @@ namespace TokenBar
                 else if (!custom.TryGetValue(model, out rates) &&
                     !(snap.aliases != null && snap.aliases.TryGetValue(model, out target) && custom.TryGetValue(target, out rates)) &&
                     !snap.prices.TryGetValue(model, out rates) && !custom.TryGetValue("*", out rates))
-                    rates = custom.TryGetValue("deepseek-v4-flash", out var fallback) ? fallback : snap.prices["*"];
+                    rates = snap.prices["*"];
                 if (day == today) Today.Add(row, rates);
 
                 string pid = Snapshot.NormalizeProjectId(row.Length > 11 ? row[11] : null);

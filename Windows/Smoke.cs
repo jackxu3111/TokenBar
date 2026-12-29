@@ -94,6 +94,8 @@ namespace TokenBar
             source = "gcp";
             if (Current().Sum.Tokens != 0) return 4;
             source = "";
+            custom["*"] = new[] { 2d, 4d, 0d, 0d };
+            if (Math.Abs(Current().Sum.Cost - .004) > 1e-8) return 68;
             custom["demo-model"] = new[] { 1d, 2d, 0d, 0d };
             if (Math.Abs(Current().Sum.Cost - .002) > 1e-8) return 5;
             custom.Clear();
@@ -247,6 +249,10 @@ namespace TokenBar
             SelectAgents(null);
             if (prefs.manual) return 38;
 
+            if (HasGcp()) return 69;
+            ApplySource("gcp");
+            if (!HasGcp() && source != "") ApplySource("");
+            if (source != "" || days != 7) return 70;
             prefs.projectLabels = false;
             memoryLabels.Clear();
             memoryLabels[pGit] = new ProjectInfo { name = "MemoryOnly", kind = "git", code = "0123" };

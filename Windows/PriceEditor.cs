@@ -54,7 +54,6 @@ namespace TokenBar
                 custom[priceKey] = values; Save(true); Render();
             }, true);
             string note = data.aliases.TryGetValue(priceKey, out var alias) ? "参考 " + alias + " 估算，可单独覆盖。" : "Free 版本按模型参考价计算，统一价仅用于无单独价格的模型。";
-            if (priceKey == "muse-ember" || priceKey == "muse-ember-1.0") note = "单次输入含缓存超过 20 万时整次按 3 倍计价。";
             TextAt(p, note, 32, 246, 493, 12, Muted);
             TextAt(p, "模型列表", 19, 299, 144, 14, Ink, true);
             TextAt(p, "按累计 Token 排序", 338, 299, 202, 12, Muted, false, TextAlignment.Right);

@@ -18,7 +18,6 @@ import unicodedata
 from urllib.parse import unquote, urlsplit
 
 ZERO = (0,) * 5
-MUSE = {'muse-ember', 'muse-ember-1.0'}
 DAY = 86400
 
 
@@ -208,9 +207,6 @@ def source_fingerprint(path, reader):
     if reader == gemini:
         root = path.parent.parent / '.project_root'
         return (*fp[:3], 0, 0, 0, digest(str(fingerprint(root)[:3])))
-    if reader == backup:
-        # Include content independently of the usage archive's signature.
-        return (*fp[:3], 0, 0, 0, hashlib.sha256(path.read_bytes()).hexdigest()[:16])
     return fp
 
 
@@ -366,24 +362,47 @@ def gemini(path, deadline):
         yield sid, root, '', None, ()
 
 
-def backup(path, deadline):
-    with path.open(encoding='utf-8-sig', newline='') as f:
-        for row in csv.DictReader(f):
-            if (row['类别'] != '主会话' or '/projects/-home-dev-projects-' not in row['原始路径']
-                    or not row.get('项目')):
+def archive_rows(archive, deadline):
+    # Track winning timestamp per message ID so equal-timestamp conflicts stay unassigned.
+    winners = {}
+    for path, checksum, _size, _mtime, proj in archive['files']:
+        if not proj:
+            continue
+        if time.monotonic() > deadline:
+            raise TimeoutError
+        raw = path.read_bytes()
+        if hashlib.sha256(raw).hexdigest() != checksum:
+            raise ValueError('archive checksum mismatch')
+        for line in raw.splitlines():
+            if time.monotonic() > deadline:
+                raise TimeoutError
+            if not line.strip() or b'"usage"' not in line:
                 continue
-            name = row['归档相对路径']
-            if ntpath.splitdrive(name)[0] or name.startswith(('/', '\\')):
-                raise ValueError
-            log = (path.parent / name).resolve()
-            if path.parent.resolve() not in log.parents or log.suffix != '.jsonl':
-                raise ValueError
-            if hashlib.sha256(log.read_bytes()).hexdigest() != row['归档SHA-256'].lower():
-                raise ValueError
-            for obj in json_lines(log, deadline, (b'"usage"',)):
-                msg = obj.get('message')
-                if obj.get('sessionId') and isinstance(msg, dict) and msg.get('id'):
-                    yield obj['sessionId'], row['项目'], '', msg['id'], ()
+            try:
+                obj = json.loads(line)
+            except (ValueError, UnicodeError):
+                continue
+            msg = obj.get('message')
+            if (not isinstance(obj, dict) or obj.get('type') != 'assistant'
+                    or not isinstance(msg, dict) or not msg.get('usage')
+                    or not msg.get('id') or msg.get('model') == '<synthetic>'):
+                continue
+            sid = obj.get('sessionId') or path.stem
+            when = obj.get('timestamp')
+            try:
+                ts = (int(dt.datetime.fromisoformat(when.replace('Z', '+00:00')).timestamp())
+                      if isinstance(when, str) else int(when / 1000 if when > 10**11 else when))
+            except (TypeError, ValueError, OverflowError):
+                continue
+            token_id = digest(f'claude:{sid}:{msg["id"]}')
+            prev = winners.get(token_id)
+            if prev is None or ts > prev[0]:
+                winners[token_id] = (ts, proj)
+            elif ts == prev[0] and prev[1] != proj:
+                winners[token_id] = (ts, '')
+    for token_id, (_, proj) in winners.items():
+        if proj:
+            yield token_id, proj
 
 
 SCHEMA = """
@@ -402,31 +421,32 @@ create table if not exists cc_confirmed_shards(date,bucket_key,tier,pid,cnt,i,o,
 """
 
 
-def sources(home, oc):
-    support = (Path(os.environ.get('APPDATA', home / 'AppData/Roaming'))
-               if sys.platform == 'win32' else home / 'Library/Application Support')
+def sources(home, oc, extra_agy=None):
     if oc.exists():
         yield 'opencode', oc, opencode
-    for app, base, pattern, reader in (
+    entries = [
         ('codex', home, '.codex/state_*.sqlite', codex_db),
         ('agy', home, '.gemini/antigravity*/conversation_summaries.db', agy),
-        ('agy', support, 'orca/agy-sessions/*/conversation_summaries.db', agy),
+    ]
+    if extra_agy is not None:
+        entries.append(('agy', extra_agy, '*/conversation_summaries.db', agy))
+    entries.extend([
         ('copilot', home, '.copilot/session-state/*/workspace.yaml', copilot),
         ('grokbuild', home, '.grok/sessions/*/*/summary.json', grok),
         ('grokbuild', home, '.grok/sessions/*/*/prompt_context.json', grok),
         ('gemini', home, '.gemini/tmp/*/chats/session-*.jsonl', gemini),
-        ('gcp', home, 'Claude-Backup/按项目分类/会话来源索引.csv', backup),
         ('claude', home, '.claude/projects/**/*.jsonl', chat_log),
         ('codebuddy', home, '.codebuddy/projects/**/*.jsonl', chat_log),
         ('workbuddy', home, '.workbuddy-ai/projects/**/*.jsonl', chat_log),
         ('codex', home, '.codex/*sessions/**/*.jsonl', codex_log),
-    ):
+    ])
+    for app, base, pattern, reader in entries:
         for path in sorted(base.glob(pattern)):
             yield app, path, reader
 
 
 class Metadata:
-    def __init__(self, db, home, oc, labels, warnings):
+    def __init__(self, db, home, oc, labels, warnings, extra_agy=None, archive=None):
         db.executescript(SCHEMA)
         with db:
             db.execute("insert or ignore into project_kv values('pid_secret',?)", (os.urandom(32),))
@@ -450,7 +470,54 @@ class Metadata:
         cached = {k: (tuple(fp), json.loads(data)) for k, *fp, data in db.execute('select * from meta_scanned')}
         self.cursor = ''
         known_labels = {pid for pid, in db.execute('select pid from project_labels')}
-        candidates = list(sources(home, oc))
+        active_archive_key = None
+        if archive:
+            archive_key = pid_for(self.secret, 'gcp-archive:' + archive['prefix'])
+            if archive.get('failed'):
+                if (archive_key in cached and archive.get('usage_sig')
+                        and cached[archive_key][0][2] == archive['usage_sig']):
+                    active_archive_key = archive_key
+            elif archive.get('files'):
+                try:
+                    fp = (len(archive['files']), 0, archive['usage_sig'], 0, 0, 0, archive['proj_sig'])
+                    unchanged = archive_key in cached and cached[archive_key][0] == fp
+                    missing = None
+                    if unchanged:
+                        missing = {r[3] for r in cached[archive_key][1] if r[3] and r[3] not in self.names
+                                   and not (labels and previous and r[3] in known_labels)}
+                    if not unchanged or missing:
+                        if time.monotonic() >= self.deadline:
+                            raise TimeoutError
+                        rows = set()
+                        for token_id, cwd in archive_rows(archive, self.deadline):
+                            label = clean_name(cwd, self.home)
+                            if not label:
+                                continue
+                            pid = pid_for(self.secret, 'gcp:' + cwd)
+                            self.names[pid] = label
+                            if missing is not None:
+                                missing.discard(pid)
+                                if not missing:
+                                    break
+                                continue
+                            rows.add(('gcp', '', token_id, pid, 'gcp', (), False))
+                        if not unchanged:
+                            data = sorted(rows)
+                            cached[archive_key] = fp, data
+                            self.updates.append((archive_key, *fp, json.dumps(data, separators=(',', ':'))))
+                    active_archive_key = archive_key
+                except TimeoutError:
+                    if labels:
+                        warnings.add('项目元数据稍后重试')
+                    if (archive_key in cached and archive.get('usage_sig')
+                            and cached[archive_key][0][2] == archive['usage_sig']):
+                        active_archive_key = archive_key
+                except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError):
+                    warnings.add('项目元数据 gcp')
+                    if (archive_key in cached and archive.get('usage_sig')
+                            and cached[archive_key][0][2] == archive['usage_sig']):
+                        active_archive_key = archive_key
+        candidates = list(sources(home, oc, extra_agy=extra_agy))
         if candidates:
             # Carry a hashed cursor past oversized or locked inputs, including in privacy mode.
             saved = db.execute("select value from project_kv where key='label_cursor'").fetchone()
@@ -461,7 +528,7 @@ class Metadata:
         if not labels:
             # Resume in cursor order within each class. A large log should never
             # block all the inexpensive name lookups on the next refresh.
-            candidates.sort(key=lambda item: item[2] in (chat_log, codex_log, backup))
+            candidates.sort(key=lambda item: item[2] in (chat_log, codex_log))
         for app, path, reader in candidates:
             key = pid_for(self.secret, str(path))
             try:
@@ -492,9 +559,12 @@ class Metadata:
                     OverflowError, RecursionError, csv.Error):
                 warnings.add('项目元数据 ' + app)
         # Preserve evidence for deleted files. A refreshed file replaces only its own contribution.
+        # Archive evidence is strictly scoped to the active archive index.
         fallback = defaultdict(set)
-        for _, data in cached.values():
+        for cache_key, (_, data) in cached.items():
             for app, sid, msg, pid, kind, parents, secondary in data:
+                if app == 'gcp' and cache_key != active_archive_key:
+                    continue
                 if pid:
                     self.kinds[pid] = kind
                     (fallback if secondary else self.sessions)[app, sid].add(pid)
@@ -630,7 +700,7 @@ def minus(a, b):
 
 
 def tier(app, model, nums):
-    return app == 'opencode' and model in MUSE and nums[1]+nums[3]+nums[4] > 200000
+    return False
 
 
 def match_dates(changes, gone):
@@ -784,7 +854,7 @@ def annotate(db, meta, rows, tail, gcp, tail_start, zone):
         group[pid] = plus(group.get(pid, ZERO), nums)
 
     for day, key, long, pid, *nums, app, model in db.execute('select * from cc_confirmed_shards'):
-        add('archive', day, app, model, '', long, pid, nums)
+        add('archive', day, app, model, '', False, pid, nums)
     for t, app, model, sid, pid, *nums in db.execute("""select t,orig_app,norm_model,orig_sid_digest,
             pid,cnt,i,o,r,w from cc_req_evidence where first_gone_at is null"""):
         if sid and app in ('claude','codebuddy','workbuddy'):
@@ -799,16 +869,13 @@ def annotate(db, meta, rows, tail, gcp, tail_start, zone):
 
     output = []
     for index, original in enumerate(rows):
-        row = [*original[:9], original[9] if len(original)>9 else 'local',
-               bool(original[10]) if len(original)>10 else False]
+        row = [*original[:9], original[9] if len(original)>9 else 'local', False]
         day, app, model, sid = row[:4]
         origin = ('gcp' if row[9] == 'gcp' else 'archive' if not sid else
                   'tail' if index >= tail_start else 'cc')
-        found = parts.get((origin, day, app, model, sid, row[10]))
+        found = parts.get((origin, day, app, model, sid, False))
         if found:
-            # A missing Muse request breakdown can collapse two historical tiers
-            # into one fallback row. Never infer a split from that fallback price.
-            partial = origin == 'archive' and not (app == 'opencode' and model in MUSE)
+            partial = origin == 'archive'
             output.extend(split(row, found, residual=partial))
         else:
             pid = meta.lookup(app, sid) if origin in ('cc', 'tail') else ''

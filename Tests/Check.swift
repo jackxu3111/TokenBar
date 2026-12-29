@@ -23,9 +23,9 @@ import SwiftUI
         checkTotals(split, against: report.sum)
         print(report.sum.tokens,report.sum.requests,report.sum.money,report.sum.unknown,report.today)
         let sample = try JSONDecoder().decode(Entry.self, from: Data(#"["2025-01-01","opencode","foo","abc",1,1000000,1000000,1000000,1000000]"#.utf8))
-        let long = try JSONDecoder().decode(Entry.self, from: Data(#"["2025-01-01","opencode","muse-ember","abc",1,1000000,0,0,0,"local",true]"#.utf8))
-        let tier = Report(rows:[long], prices:["muse-ember":[1,0,0,0]])
-        precondition(tier.sum.cost == 3 && tier.sum.tokens == 1000000)
+        let long = try JSONDecoder().decode(Entry.self, from: Data(#"["2025-01-01","opencode","demo-legacy","abc",1,1000000,0,0,0,"local",true]"#.utf8))
+        let tier = Report(rows:[long], prices:["demo-legacy":[1,0,0,0]])
+        precondition(tier.sum.cost == 1 && tier.sum.tokens == 1000000)
         let base = Report(rows:[sample],prices:["*":[1,2,3,4]])
         precondition(base.sum.cost == 10 && base.sum.unknown == 0)
         precondition(Report(rows:[sample],prices:["*":[1,2,3,4],"foo":[1,1,1,1]]).sum.cost == 4)
@@ -61,7 +61,7 @@ import SwiftUI
         let store = Store(fx: fx, automatic: false, defaults: defaults)
         store.snapshot = snapshot
         precondition(store.group == 3 && store.projectScope == .all && !store.sortByCost)
-        precondition(snapshot.aliases["*"] == "deepseek-v4-flash" && report.sum.unknown == 0)
+        precondition(snapshot.prices["*"] == [0.3,1.2,0.006,0] && snapshot.aliases["*"] == nil && report.sum.unknown == 0)
         precondition(store.countStyle == .english)
         precondition(CountStyle.english.tokens(1_000) == "1K")
         precondition(CountStyle.english.tokens(1_000_000) == "1M")
@@ -140,16 +140,18 @@ import SwiftUI
             store.selected = ""
             store.showAgents()
         }
-        store.overrides = ["deepseek-v4-flash":[1,2,3,4]]
-        precondition(store.rates["*"] == [1,2,3,4])
-        store.overrides["*"] = [4,3,2,1]
-        precondition(store.rates["*"] == [4,3,2,1])
-        store.overrides = ["claude-opus-5-5":[2,3,4,5],"smart":[4,5,6,7]]
-        precondition(store.rates["smart:high"] == [2,3,4,5] && store.rates["smart"] == [4,5,6,7])
-        store.overrides = ["deepseek-v4-pro":[1,2,3,4], "gpt-5.6-luna":[5,6,7,8]]
-        precondition(store.rates["big-pickle"] == [1,2,3,4])
-        precondition(store.rates["codex-auto-review"] == [5,6,7,8])
+        store.snapshot = Snapshot(rows:[sample], prices:["*":[0.3,1.2,0.006,0]], warnings:[],
+                                  aliases:["demo-high":"demo", "demo-low":"demo"], detected:[])
+        store.overrides = ["demo":[2,3,4,5],"demo-low":[4,5,6,7]]
+        precondition(store.rates["demo-high"] == [2,3,4,5] && store.rates["demo-low"] == [4,5,6,7])
+        precondition(store.rates["*"] == [0.3,1.2,0.006,0])
+        store.save("*", [4,3,2,1])
+        precondition(Store(fx:fx, automatic:false, defaults:defaults).rates["*"] == [4,3,2,1])
+        store.save("*", nil)
+        precondition(store.rates["*"] == [0.3,1.2,0.006,0])
+        store.snapshot = snapshot
         store.overrides = original
+        defaults.removeObject(forKey:"rates")
         store.selectGroup(0)
         for agent in Set(snapshot.rows.map(\.app)) {
             store.agent = agent
@@ -341,7 +343,7 @@ private extension Check {
                               source: "local", included: agents, calendar: calendar, projectScope: .project(git), projects: labels)
         precondition(filtered.models["excluded"] == nil && filtered.models["max"] == 40)
         precondition(filtered.today == 2260 && filtered.currentDay.unknown == 5)
-        precondition(filtered.sum.tokens == 15 && filtered.sum.unknown == 5 && abs(filtered.sum.cost - 0.0003) < 1e-12)
+        precondition(filtered.sum.tokens == 15 && filtered.sum.unknown == 5 && abs(filtered.sum.cost - 0.0001) < 1e-12)
         precondition(filtered.daily.count == 1 && filtered.daily[rows[1].day]?.tokens == 15)
         precondition(filtered.lastGCPDay == nil && filtered.groups["premium"]?.tokens == 10)
         let history = Report(rows: rows, days: 1, selected: rows[0].day, calendar: calendar, projectScope: .unknown)
@@ -592,6 +594,21 @@ private extension Check {
         try writeProbe(name: "", present: false)
         await store.refresh()
         precondition(store.projectScope == .all && store.group == 3 && store.selected == "1999-01-01")
+        // Verify -IB (dont_write_bytecode) and GCP source reset when GCP rows disappear.
+        let bcProbe = """
+        import json, sys
+        print(json.dumps(dict(rows=[],projects={},prices={"*":[0.3,1.2,0.006,0]},warnings=["B=" + str(sys.dont_write_bytecode)],aliases={},detected=[])))
+        """
+        try bcProbe.write(to: probe, atomically: true, encoding: .utf8)
+        let bcSnap = try await Store.collect(at: probe, zone: TimeZone(identifier: "UTC")!)
+        precondition(bcSnap.warnings == ["B=True"])
+        store.days = 14
+        store.snapshot = fixture
+        store.source = "gcp"
+        precondition(store.hasGCP && store.source == "gcp" && store.days == 0)
+        try writeProbe(name: "LocalOnly", code: "aaaa11", present: true)
+        await store.refresh()
+        precondition(!store.hasGCP && store.source == "" && store.days == 14 && store.group == 0)
         store.focusProject("")
         await store.refresh()
         precondition(store.projectScope == .unknown && store.report.sum.tokens == 0)
