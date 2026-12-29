@@ -22,7 +22,7 @@ namespace TokenBar
             prefs.manual = true;
             if (Current().Sum.Tokens != 0) return 3;
             prefs.manual = false;
-            source = "gcp";
+            source = "remote-1";
             if (Current().Sum.Tokens != 0) return 4;
             source = "";
             custom["*"] = new[] { 2d, 4d, 0d, 0d };
@@ -32,7 +32,7 @@ namespace TokenBar
             custom.Clear();
             group = 2;
             data.rows[0][3] = "abc";
-            if (!Current().Groups.ContainsKey("claude · abc")) return 10;
+            if (!Current().Groups.ContainsKey("Claude Code · abc")) return 10;
             group = 0;
             var rows = new System.Collections.Generic.List<object[]>();
             int index = 0;
@@ -46,14 +46,26 @@ namespace TokenBar
                 }
                 index++;
             }
-            rows.Add(new object[] { data.today, "claude", "demo-model", "synthetic-0002", 2, 5000, 700, 8000, 0, "gcp" });
+            rows.Add(new object[] { data.today, "claude", "demo-model", "synthetic-0002", 2, 5000, 700, 8000, 0, "remote-1" });
             data.rows = rows.ToArray();
+            data.sources = new[]
+            {
+                new RemoteSource
+                {
+                    id = "remote-1", name = "测试云主机", kind = "ssh", enabled = true, auto_sync = true,
+                    last_sync = 1767000000, last_error = "", records = 2, endpoint = "dev@cloud-box",
+                    port = 22, python = "python3", identity = ""
+                }
+            };
             data.detected = prefs.order.Take(8).ToArray();
-            if (Current().GcpTokens != 13700) return 6;
+            if (Current().RemoteTokens != 13700) return 6;
+            group = 2;
+            if (!Current().Groups.ContainsKey("测试云主机 · Claude Code · synthetic-")) return 12;
+            group = 0;
             source = "local";
-            if (Current().GcpTokens != 0) return 7;
+            if (Current().RemoteTokens != 0) return 7;
             source = "";
-            foreach (var name in new[] { "compact", "expanded", "settings", "zone", "prices" })
+            foreach (var name in new[] { "compact", "expanded", "settings", "zone", "prices", "remotes" })
             {
                 expanded = name == "expanded"; page = name == "compact" || expanded ? "main" : name;
                 Render();

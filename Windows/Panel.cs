@@ -106,36 +106,54 @@ namespace TokenBar
             var p = canvas = new Canvas { Width = 562, Height = height - 2 };
             frame.Child = p; frame.Margin = new Thickness(8);
             Put(p, Logo("TokenBar", 32), 14, 10, 32, 32);
-            TextAt(p, page == "main" ? "TokenBar" : page == "prices" ? "模型定价" : page == "zone" ? "统计时区" : "设置", 51, 14, 94, 17, Ink, true);
+            TextAt(p, page == "main" ? "TokenBar" : page == "prices" ? "模型定价" : page == "zone" ? "统计时区" : (page == "remotes" || page == "remote-edit") ? "远程来源" : "设置", 51, 14, 94, 17, Ink, true);
             var report = Current();
             if (page == "main")
             {
-                if (agent == null) TextAt(p, prefs.manual ? "已选 " + VisibleAgents().Length + " 个" : "全部智能体", 145, 18, 110, 12, Muted);
-                else Chip(p, "‹ " + NameOf(agent), 139, 14, 118, () => { agent = null; group = 0; Render(); });
-                if (data.rows.Any(r => r.Length > 9 && (string)r[9] == "gcp"))
+                if (agent == null) TextAt(p, prefs.manual ? "已选 " + VisibleAgents().Length + " 个" : "全部智能体", 145, 18, 98, 12, Muted);
+                else Chip(p, "‹ " + NameOf(agent), 139, 14, 104, () => { agent = null; group = 0; Render(); });
+                var activeSources = ActiveSources();
+                if (activeSources.Length > 0 || (source != "" && source != "local"))
                 {
+                    var items = new List<KeyValuePair<string, string>>
+                    {
+                        new KeyValuePair<string, string>("", "全部来源"),
+                        new KeyValuePair<string, string>("local", "仅本机")
+                    };
+                    foreach (var s in activeSources) items.Add(new KeyValuePair<string, string>(s.id, s.name));
                     var selector = Put(p, new ComboBox
                     {
-                        ItemsSource = new[] { "全部来源", "仅本机", "GCP 历史" },
-                        SelectedIndex = source == "" ? 0 : source == "local" ? 1 : 2,
+                        ItemsSource = items,
+                        DisplayMemberPath = "Value",
+                        SelectedValuePath = "Key",
+                        SelectedValue = items.Any(i => i.Key == source) ? source : "",
                         FontSize = 12,
-                        VerticalContentAlignment = VerticalAlignment.Center
-                    }, 266, 14, 100, 25);
-                    selector.SelectionChanged += (s, e) => ChangeSource(new[] { "", "local", "gcp" }[selector.SelectedIndex]);
+                        VerticalContentAlignment = VerticalAlignment.Center,
+                        ToolTip = "切换本机与已接入的远程来源，离线可用"
+                    }, 248, 14, 118, 25);
+                    selector.SelectionChanged += (s, e) =>
+                    {
+                        var next = selector.SelectedValue as string ?? "";
+                        if (next != source) ChangeSource(next);
+                    };
                 }
-                Chip(p, busy ? "…" : "↻", 373, 14, 31, () => { _ = RefreshUsage(true); }).ToolTip = "刷新用量和汇率";
+                Chip(p, busy || syncingRemotes ? "…" : "↻", 373, 14, 31, () => { _ = RefreshUsage(true); }).ToolTip = "刷新用量、远程来源和汇率";
                 Chip(p, "⚙ 设置", 410, 14, 60, () => { page = "settings"; Render(); });
                 Chip(p, "模型定价", 477, 14, 69, () => { page = "prices"; Render(); });
                 Overview(report);
             }
             else
             {
-                Chip(p, page == "zone" ? "返回设置" : "完成", 463, 14, 82, () =>
+                string backLabel = (page == "zone" || page == "remotes") ? "返回设置" : page == "remote-edit" ? "返回列表" : "完成";
+                Chip(p, backLabel, 463, 14, 82, () =>
                 {
-                    page = page == "zone" ? "settings" : "main"; Render();
+                    page = (page == "zone" || page == "remotes") ? "settings" : page == "remote-edit" ? "remotes" : "main";
+                    Render();
                 }, true);
                 if (page == "settings") SettingsPage();
                 if (page == "zone") ZonePage();
+                if (page == "remotes") RemotePage();
+                if (page == "remote-edit") RemoteEditPage();
                 if (page == "prices") Prices(report);
             }
             if (height > 427) Footer();
@@ -144,10 +162,8 @@ namespace TokenBar
         }
         void ChangeSource(string next)
         {
-            if (next == "gcp") { prior = days; days = 0; group = 1; agent = null; selected = null; }
-            else if (source == "gcp") { days = prior; group = 0; agent = null; selected = null; }
             source = next;
-            if (!VisibleAgents().Contains(agent)) agent = null;
+            if (agent != null && !VisibleAgents().Contains(agent)) agent = null;
             Render();
         }
         void Overview(Report r)
@@ -174,11 +190,53 @@ namespace TokenBar
                 label.FontFamily = new FontFamily("Segoe UI"); label.ToolTip = i == 0 ? t.Tokens.ToString("N0") : values[i];
                 if (values[i].Length > 10) label.FontSize = 18;
             }
-            string split = source == "local" ? "仅本机 · 已排除 GCP 历史" :
-                (source == "" ? "本机 " + Count(t.Tokens - r.GcpTokens) + "    " : "") +
-                (r.GcpTokens > 0 ? "GCP " + Count(r.GcpTokens) : r.LastGcp.HasValue ? "本期 GCP 为 0 · 最近记录 " + r.LastGcp.Value.ToString("yyyy-MM-dd") : "无 GCP 记录");
-            TextAt(p, split, 31, 201, 383, 11, Muted);
-            if (r.LastGcp.HasValue && r.GcpTokens == 0 && (days != 0 || selected.HasValue))
+            var activeSources = ActiveSources();
+            string split;
+            string splitTip = null;
+            bool showAllHistory = false;
+            if (activeSources.Length == 0 && source == "")
+            {
+                split = "本机统计";
+                var connect = Chip(p, "接入远程", 448, 198, 81, () => { page = "remotes"; Render(); }, false, 20);
+                connect.Background = Brushes.Transparent; ((TextBlock)connect.Child).Foreground = Blue;
+            }
+            else if (source == "local")
+            {
+                split = "仅本机 · 已排除 " + activeSources.Length + " 个远程来源";
+            }
+            else if (source != "")
+            {
+                DateTime latest;
+                bool hasLatest = r.LastSourceDay.TryGetValue(source, out latest);
+                if (t.Tokens > 0 && r.Daily.Count > 0)
+                    split = $"{SourceName(source)} · {r.Daily.Keys.Min():yyyy-MM-dd} 至 {r.Daily.Keys.Max():yyyy-MM-dd} · {r.Daily.Count} 个活跃日";
+                else if (hasLatest)
+                    split = $"{SourceName(source)} · 本期无记录 · 最近 {latest:yyyy-MM-dd}";
+                else
+                    split = $"{SourceName(source)} · 所选智能体无记录";
+                showAllHistory = t.Tokens == 0 && hasLatest && (days != 0 || selected.HasValue);
+            }
+            else
+            {
+                long localTokens = r.SourceTokens.ContainsKey("local") ? r.SourceTokens["local"] : 0;
+                splitTip = String.Join("\n", activeSources.Select(s => s.name + "：" + Count(r.SourceTokens.ContainsKey(s.id) ? r.SourceTokens[s.id] : 0)));
+                if (activeSources.Length == 1)
+                {
+                    var single = activeSources[0];
+                    long val = r.SourceTokens.ContainsKey(single.id) ? r.SourceTokens[single.id] : 0;
+                    DateTime latest;
+                    bool hasLatest = r.LastSourceDay.TryGetValue(single.id, out latest);
+                    split = $"本机 {Count(localTokens)}    " + (val > 0 ? $"{single.name} {Count(val)}" : hasLatest ? $"本期 {single.name} 为 0 · 最近 {latest:yyyy-MM-dd}" : $"无 {single.name} 记录");
+                }
+                else
+                {
+                    split = $"本机 {Count(localTokens)}    " + (r.RemoteTokens > 0 ? $"远程({activeSources.Length}) {Count(r.RemoteTokens)}" : r.LastRemoteDay.HasValue ? $"本期远程为 0 · 最近 {r.LastRemoteDay.Value:yyyy-MM-dd}" : "无远程记录");
+                }
+                showAllHistory = r.LastRemoteDay.HasValue && r.RemoteTokens == 0 && (days != 0 || selected.HasValue);
+            }
+            var splitLabel = TextAt(p, split, 31, 201, showAllHistory ? 395 : 412, 11, Muted);
+            if (!String.IsNullOrEmpty(splitTip)) splitLabel.ToolTip = splitTip;
+            if (showAllHistory)
                 Chip(p, "看全部历史", 436, 198, 93, () => { days = 0; selected = null; Render(); }, false, 20);
             Box(p, 31, 225, 500, 1, Track, 0);
             TextAt(p, "用量热力图", 31, 238, 92, 14, Ink, true);
@@ -241,11 +299,7 @@ namespace TokenBar
                 row.MouseEnter += (s, e) => row.Background = Hover;
                 row.MouseLeave += (s, e) => row.Background = Brushes.Transparent;
                 row.ToolTip = $"{pair.Key} · {t.Tokens:N0} Token · {t.Records:N0} 条记录";
-                string title = pair.Key;
-                if (group == 0) title = NameOf(title);
-                int end = title.IndexOf(' ');
-                if (group == 2 && end > 0)
-                    title = NameOf(title.Substring(0, end)) + title.Substring(end);
+                string title = group == 0 ? NameOf(pair.Key) : pair.Key;
                 TextAt(row, title, group == 0 ? 30 : 4, 6, group == 0 ? 130 : 184);
                 double start = group == 0 ? 163 : 194;
                 Box(row, start, 13, 268 - start, 6, Track);

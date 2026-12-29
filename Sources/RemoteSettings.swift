@@ -1,0 +1,468 @@
+import AppKit
+import SwiftUI
+import UniformTypeIdentifiers
+
+struct RemoteSettings: View {
+    @Bindable var store: Store
+    @Binding var showing: Bool
+    @State private var editing = false
+    @State private var target: RemoteSource?
+    @State private var defaultKind = "ssh"
+    @State private var confirmDeleteID: String?
+    @State private var notice = ""
+    @State private var noticeIsError = false
+
+    private var hasOnlineSources: Bool {
+        store.snapshot.sources.contains { $0.kind != "snapshot" }
+    }
+
+    var body: some View {
+        if editing {
+            RemoteEditor(
+                store: store,
+                existing: target,
+                initialKind: defaultKind,
+                onClose: { message, isError in
+                    editing = false
+                    target = nil
+                    if let message {
+                        notice = message
+                        noticeIsError = isError
+                    }
+                }
+            )
+        } else {
+            listView
+        }
+    }
+
+    private var listView: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                Text("远程来源").font(.headline)
+                Spacer()
+                if hasOnlineSources {
+                    Button(store.syncingRemotes ? "同步中…" : "全部同步", systemImage: "arrow.triangle.2.circlepath") {
+                        Task {
+                            await store.syncRemotes(dueOnly: false)
+                            notice = "已完成远程同步"
+                            noticeIsError = false
+                        }
+                    }.controlSize(.small).disabled(store.syncingRemotes)
+                }
+                Button("添加", systemImage: "plus") {
+                    target = nil
+                    defaultKind = "ssh"
+                    confirmDeleteID = nil
+                    editing = true
+                }.controlSize(.small)
+                Button("返回设置") { showing = false }.controlSize(.small)
+            }
+            Text("支持任意服务器的 SSH 拉取、HTTP(S) 接口或离线 JSON 快照。仅存储匿名哈希与 Token 统计，不上传对话内容或路径。")
+                .font(.callout).foregroundStyle(.secondary)
+            if !notice.isEmpty {
+                Text(notice)
+                    .font(.caption)
+                    .foregroundStyle(noticeIsError ? Color.orange : Color.ink)
+                    .lineLimit(2)
+            }
+            if store.snapshot.sources.isEmpty {
+                VStack(spacing: 12) {
+                    Image(systemName: "server.rack").font(.title).foregroundStyle(Color.ink)
+                    Text("尚未接入远程服务器").font(.headline)
+                    Text("添加后可为每台服务器自定义名称，并在看板顶部随时切换查看全部或单个来源。")
+                        .font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                    HStack(spacing: 10) {
+                        Button("添加远程来源") {
+                            target = nil
+                            defaultKind = "ssh"
+                            editing = true
+                        }.buttonStyle(.borderedProminent)
+                        Button("导入快照") {
+                            target = nil
+                            defaultKind = "snapshot"
+                            editing = true
+                        }
+                    }
+                }
+                .padding(24)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .glassInset()
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 8) {
+                        ForEach(store.snapshot.sources) { item in
+                            sourceCard(item)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func sourceCard(_ item: RemoteSource) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 8) {
+                Text(item.name).font(.headline).lineLimit(1)
+                Text(item.kindLabel)
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(Color.ink)
+                    .padding(.horizontal, 6).padding(.vertical, 2)
+                    .background(Color.blue.opacity(0.1), in: Capsule())
+                Spacer()
+                Toggle("", isOn: Binding(
+                    get: { item.enabled },
+                    set: { enabled in
+                        Task {
+                            do {
+                                try await store.setRemoteEnabled(id: item.id, enabled: enabled)
+                                notice = enabled ? "已启用「\(item.name)」" : "已停用「\(item.name)」"
+                                noticeIsError = false
+                            } catch {
+                                notice = error.localizedDescription
+                                noticeIsError = true
+                            }
+                        }
+                    }
+                )).labelsHidden().toggleStyle(.switch).controlSize(.mini)
+            }
+            HStack(spacing: 8) {
+                if !item.endpoint.isEmpty {
+                    Text(item.endpoint).lineLimit(1).truncationMode(.middle)
+                    Text("·")
+                }
+                Text("\(store.countStyle.records(item.records)) 条记录").monospacedDigit()
+                Text("·")
+                Text(item.lastSync > 0 ? "同步 \(formatSync(item.lastSync))" : "尚未同步").monospacedDigit()
+            }.font(.caption).foregroundStyle(.secondary)
+            if !item.lastError.isEmpty {
+                Text(item.lastError).font(.caption).foregroundStyle(.orange).lineLimit(2)
+            }
+            HStack(spacing: 8) {
+                Spacer()
+                if item.kind == "snapshot" {
+                    Button("导入") {
+                        pickAndImport(into: item)
+                    }.controlSize(.small)
+                } else {
+                    Button("同步") {
+                        Task {
+                            await store.syncRemotes(id: item.id, dueOnly: false)
+                            if let refreshed = store.snapshot.sources.first(where: { $0.id == item.id }) {
+                                if refreshed.lastError.isEmpty {
+                                    notice = "「\(item.name)」同步完成"
+                                    noticeIsError = false
+                                } else {
+                                    notice = refreshed.lastError
+                                    noticeIsError = true
+                                }
+                            }
+                        }
+                    }.controlSize(.small).disabled(store.syncingRemotes)
+                }
+                Button("编辑") {
+                    target = item
+                    defaultKind = item.kind
+                    confirmDeleteID = nil
+                    editing = true
+                }.controlSize(.small)
+                if confirmDeleteID == item.id {
+                    Button("确认删除", role: .destructive) {
+                        Task {
+                            do {
+                                try await store.deleteRemote(id: item.id)
+                                confirmDeleteID = nil
+                                notice = "已删除「\(item.name)」"
+                                noticeIsError = false
+                            } catch {
+                                notice = error.localizedDescription
+                                noticeIsError = true
+                            }
+                        }
+                    }.controlSize(.small)
+                    Button("取消") { confirmDeleteID = nil }.controlSize(.small)
+                } else {
+                    Button("删除") { confirmDeleteID = item.id }.controlSize(.small)
+                }
+            }
+        }
+        .padding(12)
+        .glassInset(radius: 12)
+    }
+
+    private func formatSync(_ unix: Int) -> String {
+        let date = Date(timeIntervalSince1970: TimeInterval(unix))
+        var style = Date.FormatStyle().month(.twoDigits).day(.twoDigits).hour(.twoDigits(amPM: .omitted)).minute()
+        style.timeZone = store.zone
+        return date.formatted(style.locale(Locale(identifier: "zh_CN")))
+    }
+
+    private func pickAndImport(into item: RemoteSource) {
+        guard let url = chooseSnapshotFile(store: store) else { return }
+        Task {
+            do {
+                let res = try await store.importSnapshot(id: item.id, name: nil, file: url)
+                notice = "已为「\(item.name)」导入 \(res.imported ?? 0) 条记录（共 \(res.total ?? 0) 条）"
+                noticeIsError = false
+            } catch {
+                notice = error.localizedDescription
+                noticeIsError = true
+            }
+        }
+    }
+}
+
+@MainActor private func chooseSnapshotFile(store: Store) -> URL? {
+    store.modalOpen = true
+    defer { store.modalOpen = false }
+    NSApp.activate(ignoringOtherApps: true)
+    let panel = NSOpenPanel()
+    panel.title = "选择 TokenBar 用量快照 JSON"
+    panel.allowedContentTypes = [.json]
+    panel.allowsMultipleSelection = false
+    panel.canChooseDirectories = false
+    return panel.runModal() == .OK ? panel.url : nil
+}
+
+private struct RemoteEditor: View {
+    @Bindable var store: Store
+    let existing: RemoteSource?
+    let initialKind: String
+    let onClose: (String?, Bool) -> Void
+
+    @State private var name = ""
+    @State private var kind = "ssh"
+    @State private var url = ""
+    @State private var token = ""
+    @State private var clearToken = false
+    @State private var target = ""
+    @State private var port = "22"
+    @State private var python = "python3"
+    @State private var identity = ""
+    @State private var autoSync = true
+    @State private var snapshotFile: URL?
+    @State private var testing = false
+    @State private var saving = false
+    @State private var status = ""
+    @State private var statusError = false
+
+    private var isEditing: Bool { existing != nil }
+
+    private var canSave: Bool {
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty, !saving else { return false }
+        if kind == "http" { return !url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        if kind == "ssh" { return !target.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        return isEditing || snapshotFile != nil
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text(isEditing ? "编辑远程来源" : "添加远程来源").font(.headline)
+                Spacer()
+                Button("取消") { onClose(nil, false) }.controlSize(.small)
+            }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("自定义名称").font(.caption).foregroundStyle(.secondary)
+                        TextField("如：公司 GPU 机 / 阿里云开发机", text: $name)
+                            .textFieldStyle(.roundedBorder)
+                        Text("接入方式").font(.caption).foregroundStyle(.secondary).padding(.top, 4)
+                        Picker("接入方式", selection: $kind) {
+                            Text("SSH 拉取").tag("ssh")
+                            Text("HTTP 接口").tag("http")
+                            Text("快照导入").tag("snapshot")
+                        }.labelsHidden().pickerStyle(.segmented).disabled(isEditing)
+                    }.padding(12).glassInset(radius: 12)
+
+                    if kind == "http" {
+                        httpFields
+                    } else if kind == "ssh" {
+                        sshFields
+                    } else {
+                        snapshotFields
+                    }
+
+                    if !status.isEmpty {
+                        Text(status)
+                            .font(.caption)
+                            .foregroundStyle(statusError ? Color.orange : Color.ink)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+            HStack(spacing: 8) {
+                if kind != "snapshot" {
+                    Button(testing ? "测试中…" : "测试连接") {
+                        Task { await runTest() }
+                    }.disabled(testing || saving)
+                }
+                Spacer()
+                Button("取消") { onClose(nil, false) }.disabled(saving)
+                Button(saving ? "保存中…" : (kind == "snapshot" ? (isEditing ? "保存" : "导入并保存") : "保存并同步")) {
+                    Task { await runSave() }
+                }.buttonStyle(.borderedProminent).disabled(!canSave)
+            }
+        }
+        .onAppear {
+            if let existing {
+                name = existing.name
+                kind = existing.kind
+                autoSync = existing.autoSync
+                if existing.kind == "http" {
+                    url = existing.endpoint
+                } else if existing.kind == "ssh" {
+                    target = existing.endpoint
+                    port = String(existing.port)
+                    python = existing.python
+                    identity = existing.identity
+                }
+            } else {
+                kind = initialKind
+            }
+        }
+    }
+
+    private var httpFields: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("接口地址（http:// 或 https://）").font(.caption).foregroundStyle(.secondary)
+            TextField("https://your-server.example/v1/usage", text: $url)
+                .textFieldStyle(.roundedBorder)
+            Text(existing?.hasToken == true ? "Bearer 令牌（留空保留现有令牌）" : "Bearer 令牌（可选）")
+                .font(.caption).foregroundStyle(.secondary)
+            SecureField(existing?.hasToken == true ? "已保存令牌，输入可替换" : "可选", text: $token)
+                .textFieldStyle(.roundedBorder)
+                .disabled(clearToken)
+            if existing?.hasToken == true {
+                Toggle("清除已保存的令牌", isOn: $clearToken).font(.caption)
+            }
+            Toggle("刷新时自动同步（每 5 分钟检查一次）", isOn: $autoSync).font(.callout)
+        }.padding(12).glassInset(radius: 12)
+    }
+
+    private var sshFields: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("SSH 目标（user@host 或 ~/.ssh/config 别名）").font(.caption).foregroundStyle(.secondary)
+            TextField("dev@example-server", text: $target)
+                .textFieldStyle(.roundedBorder)
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("端口").font(.caption).foregroundStyle(.secondary)
+                    TextField("22", text: $port).textFieldStyle(.roundedBorder).frame(width: 90)
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("远程 Python 命令").font(.caption).foregroundStyle(.secondary)
+                    TextField("python3", text: $python).textFieldStyle(.roundedBorder)
+                }
+            }
+            Text("私钥路径（可选，默认使用系统 SSH 配置）").font(.caption).foregroundStyle(.secondary)
+            TextField("~/.ssh/id_ed25519", text: $identity).textFieldStyle(.roundedBorder)
+            Toggle("刷新时自动同步（每 5 分钟检查一次）", isOn: $autoSync).font(.callout)
+            Text("通过 SSH 标准输入运行内置只读统计脚本，无需在服务器安装服务或开放端口，仅支持免密登录。")
+                .font(.caption).foregroundStyle(.secondary)
+        }.padding(12).glassInset(radius: 12)
+    }
+
+    private var snapshotFields: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("离线 JSON 快照").font(.caption).foregroundStyle(.secondary)
+            HStack {
+                Button("选择 JSON 快照文件") {
+                    snapshotFile = chooseSnapshotFile(store: store)
+                }
+                if let snapshotFile {
+                    Text(snapshotFile.lastPathComponent).font(.callout).lineLimit(1).truncationMode(.middle)
+                } else {
+                    Text(isEditing ? "不选择文件则仅修改名称" : "未选择文件").font(.callout).foregroundStyle(.secondary)
+                }
+            }
+            Text("兼容 remote_agent.py 输出、旧版导出快照以及对象数组格式。")
+                .font(.caption).foregroundStyle(.secondary)
+        }.padding(12).glassInset(radius: 12)
+    }
+
+    private func buildRequest() -> RemoteSaveRequest {
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if kind == "http" {
+            return RemoteSaveRequest(
+                name: trimmedName,
+                kind: isEditing ? nil : "http",
+                auto_sync: autoSync,
+                url: url.trimmingCharacters(in: .whitespacesAndNewlines),
+                token: clearToken ? "" : token,
+                keep_token: !clearToken,
+                clear_token: clearToken,
+                source_id: existing?.id
+            )
+        }
+        if kind == "ssh" {
+            return RemoteSaveRequest(
+                name: trimmedName,
+                kind: isEditing ? nil : "ssh",
+                auto_sync: autoSync,
+                target: target.trimmingCharacters(in: .whitespacesAndNewlines),
+                port: Int(port.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 22,
+                python: python.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "python3" : python.trimmingCharacters(in: .whitespacesAndNewlines),
+                identity: identity.trimmingCharacters(in: .whitespacesAndNewlines),
+                source_id: existing?.id
+            )
+        }
+        return RemoteSaveRequest(name: trimmedName, kind: isEditing ? nil : "snapshot", auto_sync: false)
+    }
+
+    private func runTest() async {
+        testing = true
+        defer { testing = false }
+        var req = buildRequest()
+        req.kind = kind
+        do {
+            let res = try await store.testRemote(request: req)
+            if res.ok {
+                let list = (res.agents ?? []).map { names[$0] ?? $0 }.joined(separator: "、")
+                status = "连接成功 · 读取到 \(res.records ?? 0) 条记录" + (list.isEmpty ? "" : "（\(list)）")
+                statusError = false
+            } else {
+                status = res.error ?? "测试失败"
+                statusError = true
+            }
+        } catch {
+            status = error.localizedDescription
+            statusError = true
+        }
+    }
+
+    private func runSave() async {
+        saving = true
+        defer { saving = false }
+        do {
+            if kind == "snapshot" {
+                let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+                if let existing {
+                    _ = try await store.saveRemote(id: existing.id, request: RemoteSaveRequest(name: trimmedName))
+                    if let snapshotFile {
+                        let res = try await store.importSnapshot(id: existing.id, name: nil, file: snapshotFile)
+                        onClose("已更新「\(trimmedName)」并导入 \(res.imported ?? 0) 条记录", false)
+                    } else {
+                        onClose("已更新「\(trimmedName)」", false)
+                    }
+                } else if let snapshotFile {
+                    let res = try await store.importSnapshot(id: nil, name: trimmedName, file: snapshotFile)
+                    onClose("已导入「\(trimmedName)」（\(res.imported ?? 0) 条记录）", false)
+                }
+                return
+            }
+            let saved = try await store.saveRemote(id: existing?.id, request: buildRequest())
+            await store.syncRemotes(id: saved.id, dueOnly: false)
+            if let refreshed = store.snapshot.sources.first(where: { $0.id == saved.id }), !refreshed.lastError.isEmpty {
+                onClose("已保存「\(saved.name)」，但首次同步失败：\(refreshed.lastError)", true)
+            } else {
+                onClose("已保存并同步「\(saved.name)」", false)
+            }
+        } catch {
+            status = error.localizedDescription
+            statusError = true
+        }
+    }
+}

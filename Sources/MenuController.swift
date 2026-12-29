@@ -73,7 +73,10 @@ import Observation
         store.settings = false
         panel.present(at: anchor, on: screen)
         outsideClick = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) { [weak self] _ in
-            MainActor.assumeIsolated { self?.dismiss() }
+            MainActor.assumeIsolated {
+                guard let self, !self.store.modalOpen else { return }
+                self.dismiss()
+            }
         }
         escapeKey = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard event.keyCode == 53 else { return event }
@@ -89,7 +92,7 @@ import Observation
                 do { try await Task.sleep(for: .milliseconds(80)) } catch { return }
                 guard let self, self.panel.isVisible, let anchor = self.buttonFrame else { return }
                 // Keep editing and sheets open until dismissed explicitly.
-                if self.store.settings || self.store.pricing || self.panel.attachedSheet != nil || NSEvent.pressedMouseButtons != 0 {
+                if self.store.settings || self.store.pricing || self.store.modalOpen || self.panel.attachedSheet != nil || NSEvent.pressedMouseButtons != 0 {
                     outsideSince = nil
                     continue
                 }

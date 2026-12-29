@@ -7,5 +7,5 @@ ditto Icons build/Icons
 cp Assets/TokenBar.png build/TokenBar.png
 sdk="${SDKROOT:-$(xcrun --sdk macosx --show-sdk-path)}"
 if [[ -z "${SDKROOT:-}" && -d /Library/Developer/CommandLineTools/SDKs/MacOSX26.sdk ]]; then sdk=/Library/Developer/CommandLineTools/SDKs/MacOSX26.sdk; fi
-swiftc -sdk "$sdk" -target "$(uname -m)-apple-macos15.0"  -swift-version 6 -parse-as-library Sources/{MenuController,GlassStyle,SlidePanel,HoverRegion,Usage,Exchange,Store,Dashboard,AgentPicker,AgentSettings,ZonePicker,AgentIcon,Heatmap,Panel,Ranking,Pricing,LoginItemToggle}.swift Tests/Check.swift -o build/check
+swiftc -sdk "$sdk" -target "$(uname -m)-apple-macos15.0"  -swift-version 6 -parse-as-library Sources/{MenuController,GlassStyle,SlidePanel,HoverRegion,Usage,Exchange,Store,Dashboard,AgentPicker,AgentSettings,RemoteSettings,ZonePicker,AgentIcon,Heatmap,Panel,Ranking,Pricing,LoginItemToggle}.swift Tests/Check.swift -o build/check
 /usr/bin/python3 -I collect.py Asia/Shanghai | build/check build/dashboard.png

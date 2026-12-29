@@ -108,24 +108,32 @@ import SwiftUI
         store.resetOrder()
         precondition(store.agentOrder == AgentPicker.order)
         store.showAgents()
+        let todayStr = dayKey(.now, calendar: store.calendar)
+        let localRow = try JSONDecoder().decode(Entry.self, from: Data("[\"\(todayStr)\",\"claude\",\"claude-sonnet-4-6\",\"local123456\",1,1000,200,300,0,\"local\"]".utf8))
+        let remoteARow = try JSONDecoder().decode(Entry.self, from: Data("[\"\(todayStr)\",\"claude\",\"claude-sonnet-4-6\",\"remA1234567\",2,5000,1000,2000,0,\"remote-a\"]".utf8))
+        let remoteBRow = try JSONDecoder().decode(Entry.self, from: Data("[\"2026-01-10\",\"codex\",\"gpt-5.6-luna\",\"remB1234567\",1,3000,500,0,0,\"remote-b\"]".utf8))
+        let mockSources = [
+            RemoteSource(id: "remote-a", name: "公司 GPU 机", kind: "ssh", enabled: true, autoSync: true, lastSync: 1767000000, lastError: "", records: 2, endpoint: "dev@gpu-box", hasToken: false, port: 22, python: "python3", identity: ""),
+            RemoteSource(id: "remote-b", name: "阿里云开发机", kind: "http", enabled: true, autoSync: false, lastSync: 1766900000, lastError: "连接超时", records: 1, endpoint: "https://example.com/v1/usage", hasToken: true, port: 22, python: "python3", identity: "")
+        ]
+        let multiNames = ["remote-a": "公司 GPU 机", "remote-b": "阿里云开发机"]
+        let multiRows = [localRow, remoteARow, remoteBRow]
         for days in [1,7,30,0] {
-            let all = Report(rows: snapshot.rows, days: days)
-            let local = Report(rows: snapshot.rows, days: days, source: "local")
-            let cloud = Report(rows: snapshot.rows, days: days, source: "gcp")
-            precondition(all.gcpTokens == cloud.sum.tokens && local.gcpTokens == 0)
-            precondition(all.sum.tokens == local.sum.tokens + cloud.sum.tokens)
+            let all = Report(rows: multiRows, days: days, sourceNames: multiNames, calendar: store.calendar)
+            let local = Report(rows: multiRows, days: days, source: "local", sourceNames: multiNames, calendar: store.calendar)
+            let ra = Report(rows: multiRows, days: days, source: "remote-a", sourceNames: multiNames, calendar: store.calendar)
+            let rb = Report(rows: multiRows, days: days, source: "remote-b", sourceNames: multiNames, calendar: store.calendar)
+            precondition(all.remoteTokens == ra.sum.tokens + rb.sum.tokens)
+            precondition(all.sum.tokens == local.sum.tokens + all.remoteTokens)
+            precondition(all.sourceTokens["remote-a", default: 0] == ra.sum.tokens)
+            precondition(all.sourceTokens["remote-b", default: 0] == rb.sum.tokens)
         }
-        if let cloud = snapshot.rows.first(where: { $0.source == "gcp" }) {
-            store.selected = cloud.day
-            store.agent = cloud.app
-            let combined = store.report
-            store.source = "local"
-            precondition(store.agent == cloud.app && store.selected == cloud.day)
-            precondition(combined.sum.tokens - store.report.sum.tokens == combined.gcpTokens)
-            store.source = ""
-            store.selected = ""
-            store.showAgents()
-        }
+        let sessionReport = Report(rows: multiRows, days: 0, group: 2, sourceNames: multiNames, calendar: store.calendar)
+        precondition(sessionReport.groups.keys.contains("公司 GPU 机 · Claude Code · remA123456"))
+        precondition(sessionReport.groups.keys.contains("阿里云开发机 · Codex · remB123456"))
+        precondition(sessionReport.groups.keys.contains("Claude Code · local12345"))
+        let onlyRemoteB = Report(rows: multiRows, days: 7, source: "remote-b", sourceNames: multiNames, calendar: store.calendar)
+        precondition(onlyRemoteB.sum.tokens == 0 && onlyRemoteB.lastSourceDay["remote-b"] == "2026-01-10")
         store.snapshot = Snapshot(rows:[sample], prices:["*":[0.3,1.2,0.006,0]], warnings:[],
                                   aliases:["demo-high":"demo", "demo-low":"demo"], detected:[])
         store.overrides = ["demo":[2,3,4,5],"demo-low":[4,5,6,7]]
@@ -151,11 +159,10 @@ import SwiftUI
         store.openPricing()
         precondition(!store.missingOnly)
         store.source = "local"
-        let local = store.report.daily.values.reduce(0) { $0 + $1.tokens }
-        store.source = "gcp"
-        precondition(store.days == 0 && local + store.report.sum.tokens == report.sum.tokens)
-        store.source = ""
         precondition(store.days == 7)
+        store.source = "remote-a"
+        precondition(store.source == "remote-a")
+        store.source = ""
         store.pricing = false
         let subset: Set<String> = ["codex","claude"]
         let expected = Report(rows: snapshot.rows.filter { subset.contains($0.app) }, prices: store.rates, days: 7, calendar: store.calendar)
@@ -164,7 +171,7 @@ import SwiftUI
         precondition(store.report.sum.tokens == expected.sum.tokens && store.report.sum.cost == expected.sum.cost)
         precondition(store.report.daily.mapValues(\.tokens) == expected.daily.mapValues(\.tokens))
         precondition(store.report.groups.keys.sorted() == expected.groups.keys.sorted())
-        store.source = "gcp"
+        store.source = "remote-a"
         precondition(store.visibleAgents.isSubset(of: subset))
         store.source = ""
         store.transparency = 0.7
@@ -196,16 +203,19 @@ import SwiftUI
             store.pricing = false
         }
         store.updated = .now
+        let previewSnap = Snapshot(rows: multiRows, prices: snapshot.prices, warnings: [], aliases: snapshot.aliases, detected: snapshot.detected, sources: mockSources)
         let path = URL(fileURLWithPath:CommandLine.arguments[1])
-        for (file, dark, pricing) in [("compact",false,false),("dashboard",false,false),("dark",true,false),("prices",false,true),("gcp",false,false),("settings",false,false),("subset",false,false)] {
+        for (file, dark, pricing) in [("compact",false,false),("dashboard",false,false),("dark",true,false),("prices",false,true),("remote",false,false),("settings",false,false),("remotes",false,false),("subset",false,false)] {
+            store.snapshot = (file == "remote" || file == "remotes") ? previewSnap : snapshot
             store.countStyle = file == "compact" ? .english : .chinese
             fx.yuan = dark || pricing
             store.expanded = file != "compact"
             store.pricing = pricing
             store.group = dark ? 1 : 0
-            store.source = file == "gcp" ? "gcp" : ""
-            store.settings = file == "settings"
-            if file == "subset" { store.setAgents(subset) }
+            store.source = file == "remote" ? "remote-a" : ""
+            store.openRemoteSettings = file == "remotes"
+            store.settings = file == "settings" || file == "remotes"
+            if file == "subset" { store.setAgents(subset) } else { store.setAgents(nil) }
             let view = NSHostingView(rootView: Panel(store:store).background(Color(nsColor:.windowBackgroundColor)))
             view.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
             view.frame = NSRect(x:0,y:0,width:564,height:store.panelHeight)

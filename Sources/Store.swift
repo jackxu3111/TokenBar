@@ -1,5 +1,56 @@
 import SwiftUI
 
+struct RemoteSaveRequest: Encodable, Sendable {
+    var name: String?
+    var kind: String?
+    var enabled: Bool?
+    var auto_sync: Bool?
+    var url: String?
+    var token: String?
+    var keep_token: Bool?
+    var clear_token: Bool?
+    var target: String?
+    var port: Int?
+    var python: String?
+    var identity: String?
+    var source_id: String?
+}
+
+struct RemoteEnvelope: Decodable, Sendable {
+    let ok: Bool
+    let error: String?
+    let source: RemoteSource?
+}
+
+struct RemoteTestResult: Decodable, Sendable {
+    let ok: Bool
+    let records: Int?
+    let agents: [String]?
+    let error: String?
+}
+
+struct RemoteSyncResult: Decodable, Sendable {
+    let ok: Bool
+    let synced: [String]?
+    let updated: Bool?
+    let errors: [String:String]?
+    let sources: [RemoteSource]?
+    let error: String?
+}
+
+struct RemoteImportResult: Decodable, Sendable {
+    let ok: Bool
+    let source: RemoteSource?
+    let imported: Int?
+    let total: Int?
+    let error: String?
+}
+
+struct RemoteActionError: LocalizedError, Sendable {
+    let message: String
+    var errorDescription: String? { message }
+}
+
 @MainActor @Observable final class Store {
     let fx: Exchange
     var snapshot = Snapshot(rows:[], prices:[:], warnings:[], aliases:[:], detected:[])
@@ -8,7 +59,19 @@ import SwiftUI
     var expanded = false { didSet { if expanded != oldValue { resize?() } } }
     var pricing = false { didSet { if pricing != oldValue { resize?() } } }
     var settings = false { didSet { if settings != oldValue { resize?() } } }
+    var modalOpen = false
+    var openRemoteSettings = false
+    var syncingRemotes = false
     var fullHeight: Bool { expanded || pricing || settings }
+    var activeSources: [RemoteSource] { snapshot.sources.filter(\.enabled) }
+    var sourceNames: [String:String] {
+        Dictionary(uniqueKeysWithValues: snapshot.sources.map { ($0.id, $0.name) })
+    }
+    func sourceName(_ id: String) -> String {
+        if id.isEmpty { return "全部来源" }
+        if id == "local" { return "仅本机" }
+        return sourceNames[id] ?? id
+    }
     private let defaults: UserDefaults
     private(set) var agentOrder: [String]
 
@@ -85,20 +148,8 @@ import SwiftUI
         didSet {
             guard source != oldValue else { return }
             if !agent.isEmpty && !visibleAgents.contains(agent) { agent = "" }
-            if source == "gcp" {
-                selected = ""
-                showAgents()
-                priorDays = days
-                days = 0
-                group = 1
-            } else if oldValue == "gcp" {
-                selected = ""
-                showAgents()
-                days = priorDays
-            }
         }
     }
-    private var priorDays = 7
     var days = 7
     var group = 0
     var agent = ""
@@ -110,7 +161,7 @@ import SwiftUI
         }
         return rates
     }
-    var report: Report { Report(rows:snapshot.rows, prices:rates,days:days,selected:selected,agent:agent,group:group,source:source,included:automaticAgents ? nil : manualAgents,calendar:calendar) }
+    var report: Report { Report(rows:snapshot.rows, prices:rates,days:days,selected:selected,agent:agent,group:group,source:source,sourceNames:sourceNames,included:automaticAgents ? nil : manualAgents,calendar:calendar) }
     var today: Int { report.today }
     var showCost: Bool {
         didSet { defaults.set(showCost, forKey: "menuCost") }
@@ -185,7 +236,110 @@ import SwiftUI
             }.value
     }
 
-    func refresh(forceFX: Bool = false) async {
+    static func runRemote(at script: URL, args: [String], stdin: Data? = nil) async throws -> Data {
+        try await Task.detached(priority: .utility) {
+            let p = Process()
+            let outPipe = Pipe()
+            let inPipe = Pipe()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+            p.arguments = ["-I", script.path] + args
+            p.standardOutput = outPipe
+            p.standardInput = inPipe
+            try p.run()
+            if let stdin {
+                inPipe.fileHandleForWriting.write(stdin)
+            }
+            try? inPipe.fileHandleForWriting.close()
+            let data = outPipe.fileHandleForReading.readDataToEndOfFile()
+            p.waitUntilExit()
+            if data.isEmpty && p.terminationStatus != 0 {
+                throw RemoteActionError(message: "远程来源操作失败，请检查 Python 环境")
+            }
+            return data
+        }.value
+    }
+
+    private func remoteScriptURL() throws -> URL {
+        guard let url = Bundle.main.url(forResource: "remote", withExtension: "py") else {
+            throw RemoteActionError(message: "缺少内置脚本 remote.py")
+        }
+        return url
+    }
+
+    func saveRemote(id: String?, request: RemoteSaveRequest) async throws -> RemoteSource {
+        let script = try remoteScriptURL()
+        let body = try JSONEncoder().encode(request)
+        let args = id.map { ["update", $0, "--json", "-"] } ?? ["add", "--json", "-"]
+        let data = try await Self.runRemote(at: script, args: args, stdin: body)
+        let decoded = try JSONDecoder().decode(RemoteEnvelope.self, from: data)
+        guard decoded.ok, let saved = decoded.source else {
+            throw RemoteActionError(message: decoded.error ?? "保存远程来源失败")
+        }
+        await refresh(syncRemote: false)
+        return saved
+    }
+
+    func deleteRemote(id: String) async throws {
+        let script = try remoteScriptURL()
+        let data = try await Self.runRemote(at: script, args: ["delete", id])
+        let decoded = try JSONDecoder().decode(RemoteEnvelope.self, from: data)
+        guard decoded.ok else {
+            throw RemoteActionError(message: decoded.error ?? "删除远程来源失败")
+        }
+        if source == id { source = "" }
+        await refresh(syncRemote: false)
+    }
+
+    func setRemoteEnabled(id: String, enabled: Bool) async throws {
+        _ = try await saveRemote(id: id, request: RemoteSaveRequest(enabled: enabled))
+        if !enabled && source == id { source = "" }
+    }
+
+    func testRemote(request: RemoteSaveRequest) async throws -> RemoteTestResult {
+        let script = try remoteScriptURL()
+        let body = try JSONEncoder().encode(request)
+        let data = try await Self.runRemote(at: script, args: ["test", "--json", "-"], stdin: body)
+        return try JSONDecoder().decode(RemoteTestResult.self, from: data)
+    }
+
+    func importSnapshot(id: String?, name: String?, file: URL) async throws -> RemoteImportResult {
+        let script = try remoteScriptURL()
+        var args = ["import"]
+        if let id { args += ["--id", id] }
+        else if let name { args += ["--name", name] }
+        args += ["--file", file.path]
+        let data = try await Self.runRemote(at: script, args: args)
+        let decoded = try JSONDecoder().decode(RemoteImportResult.self, from: data)
+        guard decoded.ok else {
+            throw RemoteActionError(message: decoded.error ?? "导入快照失败")
+        }
+        await refresh(syncRemote: false)
+        return decoded
+    }
+
+    func syncRemotes(id: String? = nil, dueOnly: Bool = false) async {
+        guard !syncingRemotes else { return }
+        guard let script = Bundle.main.url(forResource: "remote", withExtension: "py") else { return }
+        syncingRemotes = true
+        defer { syncingRemotes = false }
+        var args = ["sync"]
+        if let id { args.append(id) }
+        else if dueOnly { args.append("--due-only") }
+        do {
+            let data = try await Self.runRemote(at: script, args: args)
+            let result = try JSONDecoder().decode(RemoteSyncResult.self, from: data)
+            if result.updated == true || id != nil {
+                await refresh(syncRemote: false)
+            }
+        } catch {
+            // Errors are persisted per source when remote.py runs; ignore unexpected runner issues silently during background sync.
+            if id != nil {
+                self.error = "远程同步失败：\(error.localizedDescription)"
+            }
+        }
+    }
+
+    func refresh(forceFX: Bool = false, syncRemote: Bool = false) async {
         Task { await fx.refresh(force: forceFX) }
         guard !busy else { return }
         busy = true
@@ -199,9 +353,17 @@ import SwiftUI
             guard requestedZone == target else { return }
             snapshot = loaded
             zone = target
+            if !source.isEmpty && source != "local" && !activeSources.contains(where: { $0.id == source }) {
+                source = ""
+            }
             if !agent.isEmpty && !visibleAgents.contains(agent) { showAgents() }
             updated = .now
             error = snapshot.warnings.isEmpty ? "" : "部分记录异常 " + snapshot.warnings.joined(separator:", ")
+            if syncRemote {
+                Task { await self.syncRemotes(dueOnly: false) }
+            } else if snapshot.sources.contains(where: { $0.enabled && $0.autoSync && $0.kind != "snapshot" }) {
+                Task { await self.syncRemotes(dueOnly: true) }
+            }
         } catch { self.error = "读取失败，请检查 Python 和本地日志权限" }
     }
 }

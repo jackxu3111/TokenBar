@@ -17,12 +17,71 @@ struct Entry: Decodable, Sendable {
     }
 }
 
+struct RemoteSource: Decodable, Sendable, Identifiable, Hashable {
+    let id: String
+    let name: String
+    let kind: String
+    let enabled: Bool
+    let autoSync: Bool
+    let lastSync: Int
+    let lastError: String
+    let records: Int
+    let endpoint: String
+    let hasToken: Bool
+    let port: Int
+    let python: String
+    let identity: String
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, kind, enabled
+        case autoSync = "auto_sync"
+        case lastSync = "last_sync"
+        case lastError = "last_error"
+        case records, endpoint
+        case hasToken = "has_token"
+        case port, python, identity
+    }
+
+    var kindLabel: String {
+        switch kind {
+        case "http": return "HTTP 接口"
+        case "ssh": return "SSH 拉取"
+        case "snapshot": return "离线快照"
+        default: return kind
+        }
+    }
+}
+
 struct Snapshot: Decodable, Sendable {
     let rows: [Entry]
     let prices: [String:[Double]]
     let warnings: [String]
     let aliases: [String:String]
     let detected: Set<String>
+    let sources: [RemoteSource]
+
+    enum CodingKeys: String, CodingKey {
+        case rows, prices, warnings, aliases, detected, sources
+    }
+
+    init(rows: [Entry], prices: [String:[Double]], warnings: [String], aliases: [String:String], detected: Set<String>, sources: [RemoteSource] = []) {
+        self.rows = rows
+        self.prices = prices
+        self.warnings = warnings
+        self.aliases = aliases
+        self.detected = detected
+        self.sources = sources
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        rows = try c.decode([Entry].self, forKey: .rows)
+        prices = try c.decode([String:[Double]].self, forKey: .prices)
+        warnings = try c.decode([String].self, forKey: .warnings)
+        aliases = try c.decode([String:String].self, forKey: .aliases)
+        detected = try c.decode(Set<String>.self, forKey: .detected)
+        sources = try c.decodeIfPresent([RemoteSource].self, forKey: .sources) ?? []
+    }
 }
 
 struct Total {
@@ -77,15 +136,17 @@ func dayKey(_ date: Date, calendar: Calendar = .current) -> String {
 
 struct Report {
     var sum = Total()
-    var gcpTokens = 0
-    var lastGCPDay: String?
+    var sourceTokens = [String:Int]()
+    var remoteTokens = 0
+    var lastSourceDay = [String:String]()
+    var lastRemoteDay: String?
     var daily = [String:Total]()
     var groups = [String:Total]()
     var models = [String:Int]()
     var currentDay = Total()
     var today: Int { currentDay.tokens }
     var ranking: [String] = []
-    init(rows: [Entry] = [], prices: [String:[Double]] = [:], days: Int = 0, selected: String = "", agent: String = "", group: Int = 0, source: String = "", included: Set<String>? = nil, now: Date = .now, calendar: Calendar = .current) {
+    init(rows: [Entry] = [], prices: [String:[Double]] = [:], days: Int = 0, selected: String = "", agent: String = "", group: Int = 0, source: String = "", sourceNames: [String:String] = [:], included: Set<String>? = nil, now: Date = .now, calendar: Calendar = .current) {
         let end = dayKey(now, calendar: calendar)
         let start = days == 0 ? "" : dayKey(calendar.date(byAdding:.day,value:1-days,to:now)!, calendar: calendar)
         for r in rows where included?.contains(r.app) ?? true {
@@ -95,13 +156,21 @@ struct Report {
             let rate = prices[r.model] ?? prices["*"]
             if r.day == end { currentDay.add(r,rate:rate) }
             guard agent.isEmpty || agent == r.app else { continue }
-            if r.source == "gcp" && r.day > (lastGCPDay ?? "") { lastGCPDay = r.day }
+            if r.source != "local" {
+                if r.day > (lastSourceDay[r.source] ?? "") { lastSourceDay[r.source] = r.day }
+                if r.day > (lastRemoteDay ?? "") { lastRemoteDay = r.day }
+            }
             daily[r.day,default:Total()].add(r,rate:rate)
             guard selected.isEmpty ? (r.day >= start && r.day <= end) : r.day == selected else { continue }
-            if r.source == "gcp" { gcpTokens += value }
+            sourceTokens[r.source,default:0] += value
+            if r.source != "local" { remoteTokens += value }
             sum.add(r,rate:rate)
             let name = names[r.app] ?? r.app
-            let title = group == 0 ? name : group == 1 ? r.model : name + " · " + (r.session.isEmpty ? "历史汇总" : String(r.session.prefix(10)))
+            let sidLabel = r.session.isEmpty ? "历史汇总" : String(r.session.prefix(10))
+            let sessionTitle = source.isEmpty && r.source != "local"
+                ? "\(sourceNames[r.source] ?? r.source) · \(name) · \(sidLabel)"
+                : "\(name) · \(sidLabel)"
+            let title = group == 0 ? name : group == 1 ? r.model : sessionTitle
             groups[title,default:Total()].add(r,rate:rate)
         }
         ranking = groups.keys.sorted { groups[$0]!.tokens > groups[$1]!.tokens }

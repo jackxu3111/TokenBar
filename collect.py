@@ -1,6 +1,5 @@
 """Local usage importer. Never persist prompts, responses, credentials or project paths."""
 from contextlib import closing
-import csv
 import datetime as dt
 import hashlib
 import json
@@ -9,6 +8,7 @@ from pathlib import Path
 import re
 import sqlite3
 import sys
+import time
 from zoneinfo import ZoneInfo
 
 HOME = Path.home()
@@ -178,87 +178,150 @@ def scan(db, cut):
     return sorted(detected)
 
 
-def create_remote_table(db):
-    db.execute("create table if not exists gcp_remote(id primary key,t,sid,model,i,o,r,w,app)")
+def ensure_remote_schema(db):
+    db.executescript("""
+        create table if not exists remote_sources(
+            id text primary key,
+            name text not null,
+            kind text not null,
+            config text not null default '{}',
+            enabled integer not null default 1,
+            auto_sync integer not null default 1,
+            last_sync integer not null default 0,
+            last_error text not null default '',
+            created_at integer not null default 0,
+            sort_order integer not null default 0
+        );
+        create table if not exists remote_events(
+            source_id text not null,
+            id text not null,
+            t integer not null,
+            sid text not null,
+            model text not null,
+            i integer not null,
+            o integer not null,
+            r integer not null,
+            w integer not null,
+            app text not null,
+            primary key(source_id, id)
+        );
+        create index if not exists idx_remote_events_source on remote_events(source_id);
+        create table if not exists meta(key text primary key, value text not null);
+    """)
 
 
-def archive_events(db, index):
-    # Only reuse cached data from the explicitly selected index.
-    root = index.parent
-    prefix = digest(str(index)) + ':'
-    db.execute('create table if not exists gcp_cache(id integer primary key, signature text, data text)')
-    cached = db.execute('select signature,data from gcp_cache where id=1 and signature like ?', (prefix+'%',)).fetchone()
-    try:
-        with index.open(encoding='utf-8-sig',newline='') as stream:
-            paths = {row['path']:row['sha256'].lower() for row in csv.DictReader(stream, strict=True)}
-        if not paths:
-            raise ValueError('empty archive index')
-        files = []
-        for name,checksum in sorted(paths.items()):
-            path = (root/name).resolve()
-            if Path(name).is_absolute() or root.resolve() not in path.parents or path.suffix != '.jsonl':
-                raise ValueError('unexpected backup path')
-            st = path.stat()
-            files.append((path,checksum,st.st_size,st.st_mtime_ns))
-        signature = prefix + digest(str(files))
-        if not cached or cached[0] != signature:
-            fresh = {}
-            for path,checksum,*_ in files:
-                raw = path.read_bytes()
-                if hashlib.sha256(raw).hexdigest() != checksum:
-                    raise ValueError('archive checksum mismatch')
-                for line in raw.splitlines():
-                    if not line.strip():
-                        continue
-                    x = json.loads(line)
-                    msg = x.get('message')
-                    if x.get('type') != 'assistant' or not isinstance(msg,dict) or not msg.get('usage'):
-                        continue
-                    if not msg.get('id') or msg.get('model') == '<synthetic>':
-                        continue
-                    when,sid,key,model,*nums = event('claude',x,path)
-                    if not any(nums):
-                        continue
-                    token_id = digest('claude:'+sid+':'+key)
-                    row = [stamp(when),digest(sid),normalize(model),*nums]
-                    # Stream fragments share a message ID. Prefer the final usage snapshot.
-                    if token_id not in fresh or row[0] >= fresh[token_id][0]:
-                        fresh[token_id] = row
-            if cached and not fresh:
-                raise ValueError('empty archive')
-            db.execute('insert or replace into gcp_cache values(1,?,?)',(signature,json.dumps(fresh)))
-            return fresh
-    except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError, RuntimeError, csv.Error):
-        warnings.add('GCP 备份校验失败' + ('，显示缓存' if cached else ''))
-    return json.loads(cached[1]) if cached else {}
+def migrate_legacy_gcp(db):
+    row = db.execute("select value from meta where key='legacy_gcp_migrated'").fetchone()
+    if row and row[0] == '1':
+        return
+    tables = {name for name, in db.execute("select name from sqlite_master where type='table'")}
+    merged = {}
+    if 'gcp_cache' in tables:
+        try:
+            cached = db.execute('select data from gcp_cache where id=1').fetchone()
+            if cached and cached[0]:
+                data = json.loads(cached[0])
+                if isinstance(data, dict):
+                    for key, vals in data.items():
+                        if isinstance(vals, list) and len(vals) >= 7:
+                            t, sid, model, i, o, r, w = vals[:7]
+                            app = vals[7] if len(vals) > 7 and isinstance(vals[7], str) else 'claude'
+                            merged[key] = (int(t), str(sid), normalize(str(model)), int(i), int(o), int(r), int(w), app)
+        except (sqlite3.Error, ValueError, TypeError):
+            warnings.add('旧 GCP 缓存迁移失败')
+    if 'gcp_remote' in tables:
+        try:
+            for key, t, sid, model, i, o, r, w, app in db.execute('select id,t,sid,model,i,o,r,w,app from gcp_remote'):
+                cand = (int(t), str(sid), normalize(str(model)), int(i), int(o), int(r), int(w), str(app))
+                if key not in merged or cand[0] >= merged[key][0]:
+                    merged[key] = cand
+        except (sqlite3.Error, ValueError, TypeError):
+            warnings.add('旧 GCP 快照迁移失败')
+    now = int(time.time())
+    with db:
+        if merged:
+            db.execute(
+                """insert or ignore into remote_sources
+                   (id,name,kind,config,enabled,auto_sync,last_sync,last_error,created_at,sort_order)
+                   values(?,?,?,?,?,?,?,?,?,?)""",
+                ('legacy-gcp', 'GCP 历史', 'snapshot', '{}', 1, 0, now, '', now, 0),
+            )
+            db.executemany(
+                """insert or ignore into remote_events
+                   (source_id,id,t,sid,model,i,o,r,w,app)
+                   values(?,?,?,?,?,?,?,?,?,?)""",
+                [('legacy-gcp', key, *vals) for key, vals in merged.items()],
+            )
+        db.execute("insert or replace into meta values('legacy_gcp_migrated','1')")
 
 
-def backup_rows(db, seen, zone=None):
-    create_remote_table(db)
-    events = {}
-    index = os.environ.get('TOKENBAR_ARCHIVE_INDEX')
-    if index:
-        if Path(index).is_absolute():
-            events = archive_events(db, Path(index))
-        else:
-            warnings.add('GCP 备份索引需使用绝对路径')
-    excluded = set(seen)
-    excluded.update(key for key, in db.execute("select id from tail where app in ('claude','agy')"))
-    for row in events.values():
-        row.append('claude')
-    for key,t,sid,model,i,o,r,w,app in db.execute('select * from gcp_remote'):
-        if key not in events or t >= events[key][0]:
-            events[key] = [t,sid,model,i,o,r,w,app]
+def list_remote_sources(db):
+    rows = db.execute("""
+        select s.id, s.name, s.kind, s.config, s.enabled, s.auto_sync,
+               s.last_sync, s.last_error, coalesce(c.cnt, 0)
+        from remote_sources s
+        left join (select source_id, count(*) as cnt from remote_events group by source_id) c
+          on c.source_id = s.id
+        order by s.sort_order, s.created_at, s.id
+    """).fetchall()
+    result = []
+    for sid, name, kind, raw_cfg, enabled, auto_sync, last_sync, last_error, records in rows:
+        try:
+            cfg = json.loads(raw_cfg or '{}')
+            if not isinstance(cfg, dict):
+                cfg = {}
+        except ValueError:
+            cfg = {}
+        endpoint = cfg.get('url', '') if kind == 'http' else cfg.get('target', '') if kind == 'ssh' else ''
+        port = cfg.get('port', 22)
+        if not isinstance(port, int) or isinstance(port, bool) or not (1 <= port <= 65535):
+            port = 22
+        result.append({
+            'id': sid,
+            'name': name,
+            'kind': kind,
+            'enabled': bool(enabled),
+            'auto_sync': bool(auto_sync),
+            'last_sync': int(last_sync or 0),
+            'last_error': last_error or '',
+            'records': int(records or 0),
+            'endpoint': str(endpoint or ''),
+            'has_token': bool(cfg.get('token')),
+            'port': port,
+            'python': str(cfg.get('python') or 'python3'),
+            'identity': str(cfg.get('identity') or ''),
+        })
+    return result
+
+
+def remote_rows(db, seen, zone=None):
+    local_ids = set(seen)
+    has_legacy = db.execute(
+        "select 1 from remote_sources where id='legacy-gcp' and enabled=1"
+    ).fetchone() is not None
+    if has_legacy and db.execute(
+        "select 1 from sqlite_master where type='table' and name='tail'"
+    ).fetchone():
+        local_ids.update(key for key, in db.execute("select id from tail where app in ('claude','agy')"))
     grouped = {}
-    for key,(t,sid,model,*nums,app) in events.items():
-        if key in excluded:
+    for source_id, key, t, sid, model, i, o, r, w, app in db.execute("""
+        select e.source_id, e.id, e.t, e.sid, e.model, e.i, e.o, e.r, e.w, e.app
+        from remote_events e
+        join remote_sources s on s.id = e.source_id
+        where s.enabled = 1
+    """):
+        if source_id == 'legacy-gcp' and key in local_ids:
             continue
-        day = dt.datetime.fromtimestamp(t,zone).date().isoformat()
-        group = (day,app,model,sid)
-        counts = grouped.setdefault(group,[0]*5)
-        for i,n in enumerate([1,*nums]):
-            counts[i] += n
-    return [[*group,*counts,'gcp'] for group,counts in grouped.items()]
+        day = dt.datetime.fromtimestamp(t, zone).date().isoformat()
+        group = (day, app, model, sid, source_id)
+        counts = grouped.setdefault(group, [0] * 5)
+        counts[0] += 1
+        counts[1] += int(i)
+        counts[2] += int(o)
+        counts[3] += int(r)
+        counts[4] += int(w)
+    return [[day, app, model, sid, *counts, source_id]
+            for (day, app, model, sid, source_id), counts in grouped.items()]
 
 
 # USD per million tokens: input, output, cache read, cache write.
@@ -317,6 +380,8 @@ def collect_rows(db, zone):
     db.executescript("""create table if not exists tail(id primary key,t,app,model,sid,i,o,r,w);
         create table if not exists scanned(id primary key,modified);
         create table if not exists baseline(id primary key,data);""")
+    ensure_remote_schema(db)
+    migrate_legacy_gcp(db)
     saved=db.execute('select data from baseline where id=1').fetchone()
     rows,cut,prices,seen=(json.loads(saved[0])+[[]])[:4] if saved else ([],{}, {},[])
     if CC.exists():
@@ -332,24 +397,31 @@ def collect_rows(db, zone):
         db.execute('delete from tail where app=? and t<=?',(app,limit))
     db.executemany('delete from tail where id=?', ((k,) for k in seen))
     rows = group_days(rows,zone)
-    rows.extend(backup_rows(db,seen,zone))
+    rows.extend(remote_rows(db,seen,zone))
+    sources = list_remote_sources(db)
     db.commit()
     rows.extend(group_days(db.execute("select t,app,model,sid,1,i,o,r,w from tail"),zone))
-    return rows, detected, prices
+    return rows, detected, prices, sources
 
 
 def main(zone=None):
     os.umask(0o077)
     ROOT.mkdir(parents=True,exist_ok=True)
-    with closing(sqlite3.connect(ROOT/'usage.sqlite')) as db:
-        rows, detected, prices = collect_rows(db, zone)
+    db_path = ROOT/'usage.sqlite'
+    with closing(sqlite3.connect(db_path)) as db:
+        if os.name == 'posix':
+            try:
+                os.chmod(db_path, 0o600)
+            except OSError:
+                pass
+        rows, detected, prices, sources = collect_rows(db, zone)
     rates,aliases=resolve_prices((r[2] for r in rows), prices)
     # Keep fallback separate so unmatched models remain identifiable in Pricing.
     rates['*'] = DEFAULT_RATE
     now = dt.datetime.now(zone)
     print(json.dumps(dict(clock=now.strftime("%H:%M:%S"), today=now.date().isoformat(),
                           rows=rows, detected=detected, prices=rates, aliases=aliases,
-                          warnings=sorted(warnings))))
+                          sources=sources, warnings=sorted(warnings))))
 
 
 if __name__=='__main__':

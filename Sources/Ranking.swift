@@ -55,7 +55,7 @@ struct Ranking: View {
                         }
                     }
                 }
-            }.id("\(store.group)-\(store.selected)-\(store.agent)-\(store.days)")
+            }.id("\(store.group)-\(store.selected)-\(store.agent)-\(store.days)-\(store.source)")
             .overlay {
                 if report.ranking.isEmpty {
                     Label(store.busy ? "正在汇总本机用量…" : "所选时段暂无用量", systemImage: "chart.bar")

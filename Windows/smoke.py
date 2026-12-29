@@ -10,7 +10,7 @@ app = Path(__file__).resolve().parents[1] / 'build/TokenBar-win-x64'
 with tempfile.TemporaryDirectory() as temp:
     root = Path(temp)
     env = dict(os.environ, USERPROFILE=temp, LOCALAPPDATA=str(root / 'Local'),
-               APPDATA=str(root / 'Roaming'), HOME=temp, TOKENBAR_ARCHIVE_INDEX='', TOKENBAR_AGY_DIR='')
+               APPDATA=str(root / 'Roaming'), HOME=temp, TOKENBAR_AGY_DIR='')
     logs = root / '.claude/projects/demo'
     logs.mkdir(parents=True)
     record = dict(type='assistant', timestamp=dt.datetime.now(dt.timezone.utc).isoformat(),
@@ -23,11 +23,11 @@ with tempfile.TemporaryDirectory() as temp:
     settings = root / 'Local/TokenBar'
     (settings / 'options.json').write_text(json.dumps(dict(zone='UTC', chinese='1', cost='1', fx='7.25')))
     (settings / 'prices.json').write_text(json.dumps({'bad': [1], 'valid': [1, 2, 3, 4]}))
-    views = ('compact', 'expanded', 'settings', 'zone', 'prices')
+    views = ('compact', 'expanded', 'settings', 'zone', 'prices', 'remotes')
     for name in views:
         (app.parent / (name+'-windows.png')).unlink(missing_ok=True)
     subprocess.run([str(app/'TokenBar.exe'),'--smoke'],check=True,env=env,cwd=app,timeout=45)
     for name in views:
         image = app.parent / (name+'-windows.png')
         assert image.stat().st_size > 1500, image
-    print('Windows dashboard read 1,500 synthetic tokens and rendered five views.')
+    print('Windows dashboard read 1,500 synthetic tokens and rendered six views.')

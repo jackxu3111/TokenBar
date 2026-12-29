@@ -52,16 +52,27 @@ namespace TokenBar
             detected = new string[0],
             prices = new Dictionary<string, double[]>(),
             aliases = new Dictionary<string, string>(),
+            sources = new RemoteSource[0],
             warnings = new string[0],
             today = DateTime.Today.ToString("yyyy-MM-dd")
         };
         string source = "", agent = null, page = "main", error = "", sync = "", lastZone = "";
-        int days = 7, prior = 7, group;
-        bool expanded, byCost, busy, dragging;
+        int days = 7, group;
+        bool expanded, byCost, busy, dragging, dialogOpen, syncingRemotes;
         DateTime? selected;
         DateTime Today => DateTime.ParseExact(data.today, "yyyy-MM-dd", CultureInfo.InvariantCulture);
         HashSet<string> Included => prefs.manual ? new HashSet<string>(prefs.selected) : null;
-        Report Current() => new Report(data, Today, days, selected, agent, group, custom, source, Included);
+        RemoteSource[] AllSources() => data.sources ?? new RemoteSource[0];
+        RemoteSource[] ActiveSources() => AllSources().Where(s => s.enabled).ToArray();
+        Dictionary<string, string> SourceNamesMap() => AllSources().ToDictionary(s => s.id, s => s.name);
+        string SourceName(string id)
+        {
+            if (String.IsNullOrEmpty(id)) return "全部来源";
+            if (id == "local") return "仅本机";
+            var found = AllSources().FirstOrDefault(s => s.id == id);
+            return found != null ? found.name : id;
+        }
+        Report Current() => new Report(data, Today, days, selected, agent, group, custom, source, Included, SourceNamesMap(), NameOf);
         string[] Available() => data.rows.Select(r => (string)r[1]).Concat(data.detected).Distinct().ToArray();
         string[] VisibleAgents()
         {
@@ -138,9 +149,40 @@ namespace TokenBar
             Content = frame;
             PreviewKeyDown += (s, e) => { if (e.Key == Key.Escape) Dismiss(); };
             PreviewMouseDown += (s, e) => { if (!IsActive) Activate(); };
-            Deactivated += (s, e) => { if (!smoke && !menuOpen) Dismiss(); };
+            Deactivated += (s, e) => { if (!smoke && !menuOpen && !dialogOpen) Dismiss(); };
             Closed += (s, e) => { badge?.Close(); tray.Dispose(); poll.Stop(); hover.Stop(); };
             if (!testing) InitTray();
+        }
+        async Task SyncRemotesAsync(string id = null, bool dueOnly = false)
+        {
+            if (syncingRemotes || smoke) return;
+            syncingRemotes = true;
+            try
+            {
+                var args = new List<string> { "sync" };
+                if (!String.IsNullOrEmpty(id)) args.Add(id);
+                else if (dueOnly) args.Add("--due-only");
+                var res = await RemoteClient.RunAsync(args.ToArray(), null, 60000);
+                bool updated = res.ContainsKey("updated") && Convert.ToBoolean(res["updated"]);
+                if (updated || !String.IsNullOrEmpty(id))
+                {
+                    var reloaded = await Snapshot.Read(prefs.zone);
+                    if (reloaded.sources == null) reloaded.sources = new RemoteSource[0];
+                    data = reloaded;
+                    if (source != "" && source != "local" && !ActiveSources().Any(s => s.id == source)) source = "";
+                    if (agent != null && !VisibleAgents().Contains(agent)) agent = null;
+                    UpdateTray();
+                }
+            }
+            catch (Exception)
+            {
+                if (!String.IsNullOrEmpty(id)) error = "远程同步失败";
+            }
+            finally
+            {
+                syncingRemotes = false;
+                if (IsVisible && (page == "main" || page == "remotes") && !dragging && Mouse.Captured == null) Render();
+            }
         }
         async Task RefreshUsage(bool force = false)
         {
@@ -151,6 +193,7 @@ namespace TokenBar
             {
                 var loaded = await Snapshot.Read(zone);
                 if (zone != prefs.zone) return;
+                if (loaded.sources == null) loaded.sources = new RemoteSource[0];
                 data = loaded; lastZone = zone;
                 sync = loaded.clock;
                 if (TimeSpan.TryParse(sync, out var time))
@@ -158,10 +201,18 @@ namespace TokenBar
                     poll.Interval = TimeSpan.FromSeconds(Math.Min(120, Math.Max(1, 86401 - time.TotalSeconds)));
                 }
                 prefs.order = prefs.order.Concat(Available().OrderBy(k => k)).Distinct().ToList();
+                if (source != "" && source != "local" && !ActiveSources().Any(s => s.id == source)) source = "";
                 if (agent != null && !VisibleAgents().Contains(agent)) agent = null;
                 error = data.warnings.Length > 0 ? "部分日志异常 · " + String.Join(", ", data.warnings) : "";
                 UpdateTray();
                 if (IsVisible && page == "main" && !dragging) Render();
+                if (!smoke)
+                {
+                    if (force && ActiveSources().Any(s => s.kind != "snapshot"))
+                        _ = SyncRemotesAsync(null, false);
+                    else if (!force && ActiveSources().Any(s => s.auto_sync && s.kind != "snapshot"))
+                        _ = SyncRemotesAsync(null, true);
+                }
                 if (force || (DateTime.UtcNow - prefs.checkedUtc).TotalHours >= 6)
                 {
                     try

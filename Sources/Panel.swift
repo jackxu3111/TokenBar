@@ -5,45 +5,49 @@ struct Panel: View {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     var body: some View {
         VStack(spacing: 12) {
-            HStack(spacing: 9) {
+            HStack(spacing: 7) {
                 Image(nsImage: NSImage(named: "TokenBar") ?? NSApp.applicationIconImage)
                     .resizable().scaledToFit().frame(width: 33, height: 33)
                     .frame(width: 27, height: 27).accessibilityHidden(true)
                 Text(store.settings ? "设置" : store.pricing ? "模型定价" : "TokenBar").font(.title3.bold())
+                    .fixedSize(horizontal: true, vertical: false)
                 if !store.pricing && !store.settings {
                     Divider().frame(height: 14)
                     if store.agent.isEmpty {
                         Text(store.automaticAgents ? "全部智能体" : "已选 \(store.visibleAgents.count) 个").foregroundStyle(.secondary)
+                            .lineLimit(1).fixedSize(horizontal: true, vertical: false)
                     } else {
                         Button(names[store.agent] ?? store.agent, systemImage: "chevron.left") {
                             store.showAgents()
-                        }.buttonStyle(.borderless).help("返回全部智能体排行")
+                        }.buttonStyle(.borderless).help("返回全部智能体排行").lineLimit(1)
                     }
                 }
-                Spacer()
-                if !store.settings && !store.pricing && (store.source == "gcp" || store.snapshot.rows.contains { $0.source == "gcp" }) {
+                Spacer(minLength: 4)
+                if !store.settings && !store.pricing && (!store.activeSources.isEmpty || (!store.source.isEmpty && store.source != "local")) {
                     Picker("来源", selection: $store.source) {
                         Text("全部来源").tag("")
                         Text("仅本机").tag("local")
-                        Text("GCP 历史").tag("gcp")
-                    }.labelsHidden().frame(width: 105).controlSize(.small)
-                        .help("合并 GCP 服务器快照与 Claude 备份，离线可用")
+                        ForEach(store.activeSources) { item in
+                            Text(item.name).tag(item.id)
+                        }
+                    }.labelsHidden().frame(width: 108).controlSize(.small)
+                        .help("切换本机与已接入的远程来源，离线可用")
                 }
-                if store.busy {
+                if store.busy || store.syncingRemotes {
                     ProgressView().controlSize(.small)
                 } else {
-                    Button("刷新", systemImage: "arrow.clockwise") { Task { await store.refresh(forceFX: true) } }
-                        .labelStyle(.iconOnly).buttonStyle(.borderless).help("刷新用量和汇率")
+                    Button("刷新", systemImage: "arrow.clockwise") { Task { await store.refresh(forceFX: true, syncRemote: true) } }
+                        .labelStyle(.iconOnly).buttonStyle(.borderless).help("刷新用量、远程来源和汇率")
                 }
                 if !store.pricing {
                     Button(store.settings ? "完成" : "设置", systemImage: store.settings ? "checkmark" : "gearshape") {
                         store.settings.toggle()
-                    }.controlSize(.small).help("智能体与玻璃透明度")
+                    }.controlSize(.small).fixedSize(horizontal: true, vertical: false).help("智能体、远程来源与玻璃透明度")
                 }
                 if !store.settings {
                     Button(store.pricing ? "返回看板" : "模型定价", systemImage: store.pricing ? "chevron.left" : "slider.horizontal.3") {
                         if store.pricing { store.pricing = false } else { store.openPricing() }
-                    }.controlSize(.small)
+                    }.controlSize(.small).fixedSize(horizontal: true, vertical: false)
                 }
             }
             if store.settings { AgentSettings(store: store) } else if store.pricing { Pricing(store: store) } else { Dashboard(store: store) }

@@ -5,12 +5,29 @@ struct AgentSettings: View {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     @State private var choosingZone = false
+    @State private var managingRemotes = false
 
     var body: some View {
-        if choosingZone {
-            ZonePicker(store: store, showing: $choosingZone)
-        } else {
-            settings
+        Group {
+            if choosingZone {
+                ZonePicker(store: store, showing: $choosingZone)
+            } else if managingRemotes {
+                RemoteSettings(store: store, showing: $managingRemotes)
+            } else {
+                settings
+            }
+        }
+        .onAppear {
+            if store.openRemoteSettings {
+                managingRemotes = true
+                store.openRemoteSettings = false
+            }
+        }
+        .onChange(of: store.openRemoteSettings) { _, open in
+            if open {
+                managingRemotes = true
+                store.openRemoteSettings = false
+            }
         }
     }
 
@@ -59,6 +76,18 @@ struct AgentSettings: View {
                         HStack {
                             Text(ZonePicker.name(store.zoneID)).lineLimit(1)
                             Text(ZonePicker.offset(TimeZone(identifier: store.zoneID) ?? .current))
+                            Image(systemName: "chevron.right")
+                        }
+                    }.buttonStyle(.borderless)
+                }
+                HStack {
+                    Text("远程来源").font(.headline)
+                    Text(store.snapshot.sources.isEmpty ? "未接入" : "已启用 \(store.activeSources.count) / \(store.snapshot.sources.count)")
+                        .font(.callout).monospacedDigit().foregroundStyle(.secondary)
+                    Spacer()
+                    Button { managingRemotes = true } label: {
+                        HStack(spacing: 4) {
+                            Text("管理")
                             Image(systemName: "chevron.right")
                         }
                     }.buttonStyle(.borderless)
