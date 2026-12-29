@@ -21,9 +21,9 @@
 - 项目归属按日志中的工作目录推导：能确认 Git 仓库的标记为 Git 仓库（跨 worktree 合并），否则按启动目录标记为工作目录（可能对应多个项目），无目录信息的早期汇总或历史记录归入「未归类」（固定排在项目榜末尾）。同名项目以短码消歧。
 - 项目榜图标统一：已置顶为蓝色实心图钉，其他项目为文件夹，未归类为灰色空心圆。右键具体项目可置顶到顶部、上移/下移、自定义名称或恢复原名；「设置 → 项目管理」可搜索、改名、清空置顶与全部恢复原名。该页底部「记住自动识别的目录名」可选「记住」或「不保留并清除」。
 - 数据及设置保存在 `%LOCALAPPDATA%/TokenBar`。程序会读取旧版 options.json 和 prices.json。关闭后可删除缓存目录。升级时要解压到新文件夹，保留所有文件和子目录。
-- 已导入 GCP 快照时顶部显示来源切换。在包目录的 CMD 中执行 `runtime\python.exe -IB runtime\import_gcp.py < snapshot.json` 可导入由 gcp_export.py 生成的统计快照。无需上传会话或复制 SSH 凭据。
+- 已接入远程来源时顶部显示来源切换，支持 **全部来源 / 仅本机 / 任意自定义命名来源**。在「设置 → 远程来源」中可配置 SSH 拉取、HTTP(S) 接口或离线 JSON 快照，详见 [远程服务器接入教程](docs/remote-servers.md)。Windows 便携包也支持命令行导入：`runtime\python.exe -IB runtime\remote.py import --name "我的服务器" --file snapshot.json`。
 
-从源码构建需 Python 3.10+、.NET SDK 8+ 和网络连接。运行 `python Windows/build.py`，输出 build/TokenBar-win-x64.zip。脚本下载并校验固定版本的 Python 嵌入包、tzdata 和编译引用，支持在 Mac 交叉构建。Windows 上运行 `python Windows/smoke.py` 可用临时目录及模拟会话验证采集和窗体初始化，并生成九张仅含模拟数据的界面预览（含项目榜、项目置顶与项目管理）。运行 `swift Assets/windows-icons.swift` 可在 macOS 上重新导出 Windows 所需的图标。
+从源码构建需 Python 3.10+、.NET SDK 8+ 和网络连接。运行 `python Windows/build.py`，输出 build/TokenBar-win-x64.zip。脚本下载并校验固定版本的 Python 嵌入包、tzdata 和编译引用，支持在 Mac 交叉构建。Windows 上运行 `python Windows/smoke.py` 可用临时目录及模拟会话验证采集和窗体初始化，并生成十张仅含模拟数据的界面预览（含远程来源、项目榜、项目置顶与项目管理）。运行 `swift Assets/windows-icons.swift` 可在 macOS 上重新导出 Windows 所需的图标。
 
 ## macOS 交互
 
@@ -38,10 +38,10 @@ macOS 菜单栏本机用量看板。悬停在菜单栏水晶代币或用量数�
 - 「设置 → 计数方式」默认沿用英文 K / M / B。中文模式按万、亿显示 Token 和用量记录，最多保留两位小数。悬停总量及排行仍能查看完整数字。金额和单价不受影响。
 
 - 按住顶部智能体图标左右拖动，其他图标自动让位，蓝色占位框表示松手后的落点。松手自动保存。「全部」固定在左边。隐藏图标保留原位，设置页可恢复默认顺序。
-- 在「仅本机」和「全部来源」之间切换时保留可用的智能体和日期。概览分项按选中时段计算，若当期 GCP 为零，可点「看全部历史」查看合计。热力图始终覆盖近 53 周。
+- 在「仅本机」「全部来源」与自定义命名的远程来源之间切换时保留可用的智能体和日期。概览分项按选中时段计算，若当期远程消耗为 0，可点「看全部历史」查看合计。热力图始终覆盖近 53 周。
 
 - 点击右上角「设置」调节白色玻璃透明度（20% 至 80%，默认 56%）。系统「减少透明度」优先。
-- 「自动识别」每次刷新检查支持的日志路径和 OpenCode 数据库，同时保留历史与 GCP 用量。日志存在不代表应用仍在运行或已安装。「仅选本机日志」会把当前检测到的智能体设为手动选择，来源筛选仍单独生效。
+- 「自动识别」每次刷新检查支持的日志路径和 OpenCode 数据库，同时保留历史与已接入远程来源的用量。日志存在不代表应用仍在运行或已安装。「仅选本机日志」会把当前检测到的智能体设为手动选择，来源筛选仍单独生效。
 - 手动模式可多选、全选或清空，立即保存。菜单栏今日总量、看板、排行和定价列表仅使用所选智能体的数据。顶部图标可继续临时细分，「全部」表示所选范围内全部。选择只影响统计，不删除记录，也不停止后台采集。
 
 - 在「用量概览」切换美元和人民币，自动记住选择。所有历史金额使用同一份最新参考汇率，模型单价始终以美元录入和保存，人民币模式提供换算预览。
@@ -86,18 +86,19 @@ Antigravity 与 OpenCode 使用官网原始图标 https://antigravity.google/ass
 
 macOS 执行 `./build.sh --zip` 生成 `build/TokenBar.zip`，Windows 构建脚本自动生成 `build/TokenBar-win-x64.zip`。两端仅打包新构建的应用目录，ZIP 条目使用固定时间 1980-01-01 和统一权限，不写入 UID、GID 或扩展属性。手动使用 `zip -X` 时还需单独统一文件时间，并从空白归档开始。发布前请解压检查可执行权限和签名，勿上传整个 build 目录、个人配置或真实数据截图。
 
-## GCP 历史快照与可选目录
-
-顶部来源菜单默认合并本机和 GCP。选择「GCP 历史」自动显示全部历史和模型分布，切回时恢复原时间范围。
-
 两端默认只扫描标准客户端目录。可通过环境变量（启动应用前设置，需由应用进程继承）或可选的只读配置文件 `<数据目录>/sources.json`（macOS 为 `~/Library/Application Support/TokenBar/sources.json`，Windows 为 `%LOCALAPPDATA%\TokenBar\sources.json`）指定额外本地绝对路径；环境变量优先（显式空字符串可关闭），配置文件不存在时静默跳过。
 
 - `TOKENBAR_AGY_DIR`（或 `sources.json` 的 `agy_dir`）指定额外的 Antigravity 配置目录，读取其下 `*/brain/*/.system_generated/logs/` 的完整日志与分块及对应的 `conversation_summaries.db`。关闭后停止扫描额外目录，已缓存的本地用量仍会保留。
-- `TOKENBAR_ARCHIVE_INDEX`（或 `sources.json` 的 `archive_index`）指定 UTF-8 CSV 文件，首行为 `path,sha256`（可选列 `project` 用于项目归属）。每行对应一份选定的 Claude Code 主会话归档，填写相对于索引目录的 JSONL 文件路径和文件内容的 SHA-256 十六进制摘要。仅接受目录内的文件，校验失败时提示并沿用同一索引上次的有效缓存。旧版备份需按新格式建立索引。取消变量或切换索引后，旧归档及其项目证据不再计入 GCP，已手动导入的服务器快照仍可用。
 
-备份按会话 ID 与消息 ID 的组合去重，与本机有同一标识的明细优先归本机。早期本机汇总无 ID，无法逐条校验。统计缓存只存哈希标识、时间、模型和用量。请将归档与索引留在仓库外。
+## 远程服务器来源（SSH / HTTP / 离线快照）
 
-服务器部分使用 gcp_export.py 经 SSH 标准输入只读汇总 Claude Code 和 Antigravity，含时间、模型、用量和哈希标识的 JSON 通过 import_gcp.py 导入本机 usage.sqlite 的 gcp_remote 表。重复导入按智能体、会话和消息或步骤的组合哈希更新，保留旧快照独有记录，合并备份时同一标识只计一次。此为手动快照，不自动访问服务器。云机停机后可查看历史。时间按所选统计时区换算。
+TokenBar 支持接入任意远程服务器（阿里云、腾讯云、AWS、GCP、内网 GPU 机、NAS、Docker/WSL 或另一台 Mac），并在 **设置 → 远程来源** 中为每个来源自定义名称、启用/停用、测试连接、手动同步或删除。
+
+- **SSH 拉取**：免安装、免开端口，通过标准输入运行内置 `remote_agent.py` 只读导出匿名用量。
+- **HTTP(S) 接口**：连接 `remote_agent.py --serve` 或任何遵循 `tokenbar.remote.v1` 协议的自建接口（支持 Bearer 令牌与 gzip）。
+- **离线快照**：导入 `remote_agent.py` 或兼容 JSON 文件，按来源 ID 增量合并去重，断网可查。
+
+远程来源记录不含本地项目路径，在项目榜中统一归入「未归类」。完整部署步骤、接口字段规范与故障排查见 [docs/remote-servers.md](docs/remote-servers.md)。升级用户原有的 `gcp_cache` / `gcp_remote` 数据会自动一次性迁移为可重命名、可删除的 `GCP 历史` 离线快照来源。
 
 ## 模型估值规则
 

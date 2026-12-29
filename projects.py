@@ -865,13 +865,13 @@ def annotate(db, meta, rows, tail, gcp, tail_start, zone):
             day = dt.datetime.fromtimestamp(t, zone).date().isoformat()
             add('tail', day, app, model, sid, False, meta.lookup(app, sid, key), (1, *nums))
     for group, key, nums in gcp:
-        add('gcp', *group, False, meta.lookup('gcp', '', key), nums)
+        add('remote', *group, False, meta.lookup('gcp', '', key), nums)
 
     output = []
     for index, original in enumerate(rows):
         row = [*original[:9], original[9] if len(original)>9 else 'local', False]
         day, app, model, sid = row[:4]
-        origin = ('gcp' if row[9] == 'gcp' else 'archive' if not sid else
+        origin = ('remote' if row[9] != 'local' else 'archive' if not sid else
                   'tail' if index >= tail_start else 'cc')
         found = parts.get((origin, day, app, model, sid, False))
         if found:

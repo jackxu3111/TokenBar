@@ -12,7 +12,7 @@ mkdir "$app/Contents/Resources/Icons"
 cp Icons/{LICENSE,*.svg,*.png} "$app/Contents/Resources/Icons/"
 cp build/TokenBar.icns "$app/Contents/Resources/"
 cp build/TokenBar.iconset/icon_32x32@2x.png "$app/Contents/Resources/TokenBar.png"
-cp collect.py projects.py builtin_prices.json "$app/Contents/Resources/"
+cp collect.py projects.py remote.py remote_agent.py builtin_prices.json "$app/Contents/Resources/"
 cat > "$app/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
@@ -21,7 +21,7 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 <key>CFBundleName</key><string>TokenBar</string>
 <key>CFBundleIconFile</key><string>TokenBar.icns</string>
 <key>CFBundleShortVersionString</key><string>1.0.0</string>
-<key>CFBundleVersion</key><string>3</string>
+<key>CFBundleVersion</key><string>4</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>LSUIElement</key><true/>
 </dict></plist>

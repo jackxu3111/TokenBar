@@ -120,26 +120,32 @@ import SwiftUI
         store.resetOrder()
         precondition(store.agentOrder == AgentPicker.order)
         store.showAgents()
+        let todayStr = dayKey(.now, calendar: store.calendar)
+        let localRow = try JSONDecoder().decode(Entry.self, from: Data("[\"\(todayStr)\",\"claude\",\"claude-sonnet-4-6\",\"local123456\",1,1000,200,300,0,\"local\"]".utf8))
+        let remoteARow = try JSONDecoder().decode(Entry.self, from: Data("[\"\(todayStr)\",\"claude\",\"claude-sonnet-4-6\",\"remA1234567\",2,5000,1000,2000,0,\"remote-a\"]".utf8))
+        let remoteBRow = try JSONDecoder().decode(Entry.self, from: Data("[\"2026-01-10\",\"codex\",\"gpt-5.6-luna\",\"remB1234567\",1,3000,500,0,0,\"remote-b\"]".utf8))
+        let mockSources = [
+            RemoteSource(id: "remote-a", name: "公司 GPU 机", kind: "ssh", enabled: true, autoSync: true, lastSync: 1767000000, lastError: "", records: 2, endpoint: "dev@gpu-box", hasToken: false, port: 22, python: "python3", identity: ""),
+            RemoteSource(id: "remote-b", name: "阿里云开发机", kind: "http", enabled: true, autoSync: false, lastSync: 1766900000, lastError: "连接超时", records: 1, endpoint: "https://example.com/v1/usage", hasToken: true, port: 22, python: "python3", identity: "")
+        ]
+        let multiNames = ["remote-a": "公司 GPU 机", "remote-b": "阿里云开发机"]
+        let multiRows = [localRow, remoteARow, remoteBRow]
         for days in [1,7,30,0] {
-            let all = Report(rows: snapshot.rows, days: days)
-            let local = Report(rows: snapshot.rows, days: days, source: "local")
-            let cloud = Report(rows: snapshot.rows, days: days, source: "gcp")
-            precondition(all.gcpTokens == cloud.sum.tokens && local.gcpTokens == 0)
-            precondition(all.sum.tokens == local.sum.tokens + cloud.sum.tokens)
+            let all = Report(rows: multiRows, days: days, sourceNames: multiNames, calendar: store.calendar)
+            let local = Report(rows: multiRows, days: days, source: "local", sourceNames: multiNames, calendar: store.calendar)
+            let ra = Report(rows: multiRows, days: days, source: "remote-a", sourceNames: multiNames, calendar: store.calendar)
+            let rb = Report(rows: multiRows, days: days, source: "remote-b", sourceNames: multiNames, calendar: store.calendar)
+            precondition(all.remoteTokens == ra.sum.tokens + rb.sum.tokens)
+            precondition(all.sum.tokens == local.sum.tokens + all.remoteTokens)
+            precondition(all.sourceTokens["remote-a", default: 0] == ra.sum.tokens)
+            precondition(all.sourceTokens["remote-b", default: 0] == rb.sum.tokens)
         }
-        if let cloud = snapshot.rows.first(where: { $0.source == "gcp" }) {
-            store.selected = cloud.day
-            store.agent = cloud.app
-            let combined = store.report
-            store.source = "local"
-            let visible = store.visibleAgents.contains(cloud.app)
-            precondition(store.agent == (visible ? cloud.app : "") && store.selected == cloud.day)
-            if visible { precondition(combined.sum.tokens - store.report.sum.tokens == combined.gcpTokens) }
-            else { precondition(combined.sum.tokens == combined.gcpTokens) }
-            store.source = ""
-            store.selected = ""
-            store.showAgents()
-        }
+        let sessionReport = Report(rows: multiRows, days: 0, group: 2, sourceNames: multiNames, calendar: store.calendar)
+        precondition(sessionReport.groups.keys.contains("remote-a\tclaude\tremA123456"))
+        precondition(sessionReport.groups.keys.contains("remote-b\tcodex\tremB123456"))
+        precondition(sessionReport.groups.keys.contains("claude\tlocal12345"))
+        let onlyRemoteB = Report(rows: multiRows, days: 7, source: "remote-b", sourceNames: multiNames, calendar: store.calendar)
+        precondition(onlyRemoteB.sum.tokens == 0 && onlyRemoteB.lastSourceDay["remote-b"] == "2026-01-10")
         store.snapshot = Snapshot(rows:[sample], prices:["*":[0.3,1.2,0.006,0]], warnings:[],
                                   aliases:["demo-high":"demo", "demo-low":"demo"], detected:[])
         store.overrides = ["demo":[2,3,4,5],"demo-low":[4,5,6,7]]
@@ -180,11 +186,10 @@ import SwiftUI
         store.openPricing()
         precondition(!store.missingOnly)
         store.source = "local"
-        let local = store.report.daily.values.reduce(0) { $0 + $1.tokens }
-        store.source = "gcp"
-        precondition(store.days == 0 && local + store.report.sum.tokens == report.sum.tokens)
-        store.source = ""
         precondition(store.days == 7)
+        store.source = "remote-a"
+        precondition(store.source == "remote-a")
+        store.source = ""
         store.pricing = false
         let subset: Set<String> = ["codex","claude"]
         let expected = Report(rows: snapshot.rows.filter { subset.contains($0.app) }, prices: store.rates, days: 7, calendar: store.calendar)
@@ -193,7 +198,7 @@ import SwiftUI
         precondition(store.report.sum.tokens == expected.sum.tokens && store.report.sum.cost == expected.sum.cost)
         precondition(store.report.daily.mapValues(\.tokens) == expected.daily.mapValues(\.tokens))
         precondition(store.report.groups.keys.sorted() == expected.groups.keys.sorted())
-        store.source = "gcp"
+        store.source = "remote-a"
         precondition(store.visibleAgents.isSubset(of: subset))
         store.source = ""
         store.transparency = 0.7
@@ -225,20 +230,23 @@ import SwiftUI
             store.pricing = false
         }
         store.updated = .now
-        let panels = ["compact", "dashboard", "dark", "prices", "gcp", "settings", "subset",
+        let previewSnap = Snapshot(rows: multiRows, prices: snapshot.prices, warnings: [], aliases: snapshot.aliases, detected: snapshot.detected, sources: mockSources)
+        let panels = ["compact", "dashboard", "dark", "prices", "settings", "subset",
                       "projects", "projects-cost", "project-focus", "project-long", "project-unknown",
-                      "projects-pinned", "project-manager"]
+                      "projects-pinned", "project-manager", "remote", "remotes"]
         for file in panels {
             let dark = file == "dark", pricing = file == "prices"
+            store.snapshot = (file == "remote" || file == "remotes") ? previewSnap : snapshot
             store.countStyle = file == "compact" ? .english : .chinese
             fx.yuan = dark || pricing
             store.expanded = file != "compact"
             store.pricing = pricing
             store.exitProject()
             store.selectGroup(dark ? 1 : 0)
-            store.source = file == "gcp" ? "gcp" : ""
-            store.settings = file == "settings"
-            if file == "subset" { store.setAgents(subset) }
+            store.source = file == "remote" ? "remote-a" : ""
+            store.openRemoteSettings = file == "remotes"
+            store.settings = file == "settings" || file == "remotes"
+            if file == "subset" { store.setAgents(subset) } else { store.setAgents(nil) }
             store.sortByCost = file == "projects-cost"
             if file == "projects" || file == "projects-cost" {
                 store.setAgents(nil)
@@ -359,16 +367,16 @@ private extension Check {
         precondition(filtered.today == 2260 && filtered.currentDay.unknown == 5)
         precondition(filtered.sum.tokens == 15 && filtered.sum.unknown == 5 && abs(filtered.sum.cost - 0.0001) < 1e-12)
         precondition(filtered.daily.count == 1 && filtered.daily[rows[1].day]?.tokens == 15)
-        precondition(filtered.lastGCPDay == nil && filtered.groups["premium"]?.tokens == 10)
+        precondition(filtered.lastSourceDay["gcp"] == nil && filtered.groups["premium"]?.tokens == 10)
         let history = Report(rows: rows, days: 1, selected: rows[0].day, calendar: calendar, projectScope: .unknown)
         precondition(history.sum.tokens == 500 && history.daily.count == 2 && history.unassignedTokens == 500)
-        precondition(history.lastGCPDay == rows[1].day && history.gcpTokens == 0)
+        precondition(history.lastSourceDay["gcp"] == rows[1].day && history.sourceTokens["gcp", default: 0] == 0)
         let sessions = Report(rows: rows, group: 2, calendar: calendar, projectScope: .project(git))
         precondition(Set(sessions.ranking) == ["codex\t1234567890", "claude\t1234567890", "claude\t"])
         let all = Report(rows: rows, prices: snapshot.prices, group: 3, calendar: calendar, projects: labels)
         precondition(all.gitTokens == 115 && all.dirTokens == 168 && all.unassignedTokens == 2532)
         precondition(all.projectCount == 5 && all.gitProjectCount == 1 && all.dirProjectCount == 4)
-        precondition(all.projectAgents[git] == ["codex": 100, "claude": 15] && all.gcpTokens == 42)
+        precondition(all.projectAgents[git] == ["codex": 100, "claude": 15] && all.remoteTokens == 42)
         precondition(all.ranking == [git, dir, other, cloud, unlabeled, ""])
         let cost = Report(rows: rows.reversed(), prices: snapshot.prices, group: 3, calendar: calendar,
                           sortByCost: true, projects: labels)
@@ -553,14 +561,10 @@ private extension Check {
         store.agent = "codex"
         store.focusProject(git)
         store.source = "gcp"
-        precondition(store.projectScope == .all && store.days == 0 && store.selected.isEmpty)
-        precondition(store.group == 1 && store.agent.isEmpty && store.today == 42)
-        store.selectGroup(3)
-        store.focusProject(cloud)
-        store.showModels(for: "claude")
-        store.selected = fixture.rows[1].day
+        precondition(store.projectScope == .all && store.group == 3 && store.days == 30 && store.selected == "1999-01-01")
+        precondition(store.agent.isEmpty && store.today == 42)
         store.source = ""
-        precondition(store.days == 30 && store.group == 0 && store.selected.isEmpty)
+        precondition(store.days == 30 && store.group == 3 && store.selected == "1999-01-01")
         precondition(store.projectScope == .all && store.agent.isEmpty)
         store.focusProject(git)
         store.exitProject()
@@ -608,7 +612,7 @@ private extension Check {
         try writeProbe(name: "", present: false)
         await store.refresh()
         precondition(store.projectScope == .all && store.group == 3 && store.selected == "1999-01-01")
-        // Verify -IB (dont_write_bytecode) and GCP source reset when GCP rows disappear.
+        // Verify -IB (dont_write_bytecode) for collect and runRemote, and activeSource reconciliation.
         let bcProbe = """
         import json, sys
         print(json.dumps(dict(rows=[],projects={},prices={"*":[0.3,1.2,0.006,0]},warnings=["B=" + str(sys.dont_write_bytecode)],aliases={},detected=[])))
@@ -616,13 +620,19 @@ private extension Check {
         try bcProbe.write(to: probe, atomically: true, encoding: .utf8)
         let bcSnap = try await Store.collect(at: probe, zone: TimeZone(identifier: "UTC")!)
         precondition(bcSnap.warnings == ["B=True"])
+        let remoteBC = try await Store.runRemote(at: probe, args: ["list"])
+        let remoteBCSnap = try JSONDecoder().decode(Snapshot.self, from: remoteBC)
+        precondition(remoteBCSnap.warnings == ["B=True"])
         store.days = 14
-        store.snapshot = fixture
+        store.group = 0
+        var fixtureWithRemote = fixture
+        fixtureWithRemote.sources = [RemoteSource(id: "gcp", name: "GCP 历史", kind: "snapshot", enabled: true, autoSync: false, lastSync: 0, lastError: "", records: 2, endpoint: "", hasToken: false, port: 22, python: "python3", identity: "")]
+        store.snapshot = fixtureWithRemote
         store.source = "gcp"
-        precondition(store.hasGCP && store.source == "gcp" && store.days == 0)
+        precondition(store.source == "gcp" && store.days == 14)
         try writeProbe(name: "LocalOnly", code: "aaaa11", present: true)
         await store.refresh()
-        precondition(!store.hasGCP && store.source == "" && store.days == 14 && store.group == 0)
+        precondition(store.activeSources.isEmpty && store.source == "" && store.days == 14 && store.group == 0)
         store.focusProject("")
         await store.refresh()
         precondition(store.projectScope == .unknown && store.report.sum.tokens == 0)

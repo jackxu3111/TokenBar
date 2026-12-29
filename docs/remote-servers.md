@@ -1,0 +1,211 @@
+# 远程服务器会话接入教程
+
+TokenBar 通过统一的 **远程来源（Remote Sources）** 接口接入任意远程服务器——无论是阿里云、腾讯云、AWS、GCP、公司内网 GPU 机、NAS、Docker/WSL，还是另一台个人 Mac。
+
+接入后，你可以为每台服务器设置**自定义名称**（例如「公司 GPU 机」「阿里云开发机」「GCP 历史」）。主面板顶部下拉框一点即可切换 **全部来源 / 仅本机 / 任意自定义来源**，展开「会话」排行时会按来源名称区分远端会话。
+
+## 隐私与离线说明
+
+- 只同步匿名事件哈希、会话哈希、时间戳、智能体标识、模型名与 4 项 Token 计数（普通输入、输出、缓存读取、缓存写入）。
+- **不会**上传或存储对话正文、提示词、回复、本地文件路径、用户名或主机名。
+- 同步后的记录缓存在本机 `usage.sqlite` 中。服务器关机或断网时仍可查看历史，切换统计时区也能离线重新换日。
+- 远程来源默认以 `remote_agent.py` 导出（纯 Python 3.9+ 标准库，零第三方依赖），同步支持 Claude Code、Codex、OpenCode、Antigravity、Gemini CLI、GitHub Copilot、CodeBuddy、WorkBuddy 与 Grok Build。
+
+---
+
+## 方式一：SSH 拉取（推荐 · 免安装、免开端口）
+
+适合所有已经能通过 SSH 免密登录的 Linux / macOS 服务器或跳板机。TokenBar 会直接把内置的 `remote_agent.py` 通过 SSH 标准输入送到远端只读执行，无需在服务器上常驻进程或开放防火墙端口。
+
+### 1. 确认免密登录与 Python 版本
+
+在本机终端测试（将 `dev@your-server` 换成你的用户与主机，或 `~/.ssh/config` 中的别名）：
+
+```sh
+ssh -o BatchMode=yes dev@your-server python3 --version
+```
+
+确保返回 `Python 3.9` 或更高版本，且无需交互输入密码或二次确认指纹。
+
+### 2. 在 TokenBar 中添加
+
+1. 打开 TokenBar → **设置** → **远程来源** → **管理** → **+ 添加**。
+2. **自定义名称**：填写方便辨识的名字，例如 `公司 GPU 机`。
+3. **接入方式**：选择 **SSH 拉取**。
+4. 填写 **SSH 目标**（`dev@your-server` 或 `~/.ssh/config` 别名）、端口（默认 `22`）、远程 Python 命令（默认 `python3`）及可选私钥路径。
+5. 点击 **测试连接** 确认读取到的记录数与智能体列表。
+6. 点击 **保存并同步**。
+
+> 提示：若服务器位于跳板机后，可在 `~/.ssh/config` 中配置 `ProxyJump`，然后直接填写该 `Host` 别名即可。
+
+---
+
+## 方式二：HTTP(S) 接口（适合公网、内网 API 或自建采集服务）
+
+适合多台本机电脑共享查看同一台服务器、无法直接 SSH 连接的环境，或你希望把第三方服务接入 TokenBar 的场景。
+
+### 1. 在服务器上启动 `remote_agent.py`
+
+将仓库或安装包中的 `remote_agent.py` 复制到服务器后运行：
+
+```sh
+# 生成随机令牌并仅监听本机回环地址（配合 Nginx/Caddy 反代 HTTPS 或 Tailscale 使用）
+TOKENBAR_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')"
+echo "保存你的令牌: $TOKENBAR_TOKEN"
+TOKENBAR_TOKEN="$TOKENBAR_TOKEN" python3 remote_agent.py --serve --host 127.0.0.1 --port 8765
+```
+
+如需临时让局域网/Tailscale 访问，可把 `--host` 改为内网 IP 或 `0.0.0.0`（强烈建议同时设置 `TOKENBAR_TOKEN` 并通过 HTTPS/Tailscale 保护传输）。
+
+### 2. 可选：systemd 守护进程示例
+
+`/etc/systemd/system/tokenbar-remote.service`：
+
+```ini
+[Unit]
+Description=TokenBar Remote Usage Endpoint
+After=network.target
+
+[Service]
+Type=simple
+User=dev
+Environment=TOKENBAR_TOKEN=替换为你的随机令牌
+ExecStart=/usr/bin/python3 /home/dev/tokenbar/remote_agent.py --serve --host 127.0.0.1 --port 8765
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+```
+
+启用并检查：
+
+```sh
+sudo systemctl daemon-reload
+sudo systemctl enable --now tokenbar-remote
+curl -H "Authorization: Bearer 替换为你的随机令牌" http://127.0.0.1:8765/v1/health
+```
+
+### 3. 在 TokenBar 中添加
+
+1. 打开 **设置** → **远程来源** → **+ 添加**。
+2. **自定义名称**：例如 `阿里云开发机`。
+3. **接入方式**：选择 **HTTP 接口**。
+4. 填写接口地址（例如 `https://usage.example.com/v1/usage`）与可选 **Bearer 令牌**。
+5. 点击 **测试连接** → **保存并同步**。
+
+> 编辑已有 HTTP 来源时，令牌输入框留空表示保留原令牌；勾选「清除已保存的令牌」可移除令牌。
+
+---
+
+## 方式三：离线 JSON 快照导入（适合隔离网络或历史归档）
+
+在服务器上导出一次快照文件：
+
+```sh
+python3 remote_agent.py --output snapshot.json
+```
+
+也可以直接通过 SSH 重定向到本机文件：
+
+```sh
+ssh dev@your-server 'python3 -' < remote_agent.py > snapshot.json
+```
+
+然后在 TokenBar 中导入：
+
+- **图形界面**：打开 **设置** → **远程来源** → **导入快照**，输入自定义名称并选择 `snapshot.json`。后续可在同一来源卡片上点击 **导入** 增量合并新快照。
+- **命令行**（macOS / Linux 或 Windows）：
+  ```sh
+  # macOS
+  /usr/bin/python3 -I /path/to/remote.py import --name "旧云主机归档" --file snapshot.json
+
+  # Windows（便携包目录 CMD）
+  runtime\python.exe -IB runtime\remote.py import --name "旧云主机归档" --file snapshot.json
+  ```
+
+---
+
+## 查看、切换与重命名
+
+- 配置至少一个启用的远程来源后，主面板顶部会出现来源选择器：**全部来源** / **仅本机** / 所有已启用的自定义名称。
+- **全部来源**模式下，概览下方会显示本机与远程分项（悬停多来源汇总可查看每台服务器的独立消耗）；如果当前时段远程消耗为 0，可点击 **看全部历史** 快速展开。
+- 展开明细并切换到 **会话** 排行后，远端会话会显示 `来源名 · 智能体 · 会话哈希`。
+- 在 **设置 → 远程来源** 中可随时 **编辑** 自定义名称、**启用/停用**、**手动同步** 或两步确认 **删除**。
+
+---
+
+## 自定义第三方接口协议（`tokenbar.remote.v1`）
+
+如果你使用其他云平台或自研脚本，只需提供一个返回 UTF-8 JSON（`GET`）的接口或快照文件即可。TokenBar 同时兼容**紧凑字典格式**与**对象数组格式**。
+
+### 接口端点约定
+
+- 健康检查（可选）：`GET /v1/health` → `{"ok": true, "schema": "tokenbar.remote.v1"}`
+- 用量接口：`GET /v1/usage`（可选支持 `?since=<unix_ts>` 与 `Accept-Encoding: gzip`）
+- 鉴权（可选）：请求头 `Authorization: Bearer <token>`
+
+### 格式 A：紧凑字典格式（`remote_agent.py` 默认输出）
+
+```json
+{
+  "schema": "tokenbar.remote.v1",
+  "generated_at": 1767000000,
+  "events": {
+    "a1b2c3d4e5f60718": [1767000000, "0123456789abcdef", "claude-sonnet-4-6", 1200, 350, 800, 0, "claude"]
+  }
+}
+```
+
+数组顺序：`[unix_timestamp, session_id_or_hash, model, input, output, cache_read, cache_write, agent]`。
+
+### 格式 B：对象数组格式（便于自建脚本生成）
+
+```json
+{
+  "schema": "tokenbar.remote.v1",
+  "events": [
+    {
+      "id": "req-001",
+      "timestamp": "2026-12-29T10:30:00Z",
+      "session": "session-alpha",
+      "agent": "codex",
+      "model": "gpt-5.6-luna",
+      "input": 1200,
+      "output": 350,
+      "cache_read": 800,
+      "cache_write": 0
+    }
+  ]
+}
+```
+
+字段兼容说明：
+- `id` 与 `session` 可传原始字符串，TokenBar 入库时会自动做 SHA-256 前 16 位哈希。
+- 字段别名兼容：`agent`/`app`、`timestamp`/`t`（ISO 8601 或 Unix 秒/毫秒）、`session`/`sid`、`input`/`input_tokens`、`output`/`output_tokens`、`cache_read`/`cache_read_tokens`、`cache_write`/`cache_write_tokens`。
+
+使用 `curl` 自检接口：
+
+```sh
+curl -sS -H "Authorization: Bearer YOUR_TOKEN" https://your-server.example/v1/usage | python3 -m json.tool | head -n 30
+```
+
+---
+
+## 旧版 GCP 数据自动迁移
+
+升级到本版本后，第一次读取 `usage.sqlite` 时，如果检测到旧版 `gcp_cache` 或 `gcp_remote` 表中有数据，TokenBar 会**一次性**自动迁移为名为 `GCP 历史`（ID: `legacy-gcp`）的离线快照来源。
+
+- 迁移不会删除旧表，便于回滚。
+- 迁移完成后你可以自由 **重命名**、**停用** 或 **删除** 该来源，删除后不会再次自动迁移。
+
+---
+
+## 常见问题排查
+
+- **SSH 认证失败**：确保本机已用 `ssh-copy-id` 配置免密登录，或在设置中填写正确的私钥路径。TokenBar 固定使用 `BatchMode=yes`，不会弹出密码输入框。
+- **SSH 主机指纹校验失败**：先在终端手动执行一次 `ssh user@host` 确认指纹并写入 `known_hosts`。
+- **远程未找到 Python**：服务器若使用 conda / pyenv / 非默认路径，在 **远程 Python 命令** 中填写绝对路径（如 `/usr/local/bin/python3.11`）。
+- **HTTP 返回 401/403**：核对 `TOKENBAR_TOKEN` 与 TokenBar 中填写的 Bearer 令牌是否一致（无需手工输入 `Bearer ` 前缀）。
+- **TLS 证书校验失败**：确认反代证书链完整且域名匹配；内网自签证书建议改用 SSH 拉取或 Tailscale。
+- **同步后没看到数据**：检查「设置 → 统计智能体」是否排除了对应智能体，以及主面板时段是否选了「全部」或对应日期。

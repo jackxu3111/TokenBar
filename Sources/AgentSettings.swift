@@ -5,14 +5,35 @@ struct AgentSettings: View {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     @State private var choosingZone = false
+    @State private var managingRemotes = false
 
     var body: some View {
-        if store.managingProjects {
-            ProjectManager(store: store)
-        } else if choosingZone {
-            ZonePicker(store: store, showing: $choosingZone)
-        } else {
-            settings
+        Group {
+            if store.managingProjects {
+                ProjectManager(store: store)
+            } else if choosingZone {
+                ZonePicker(store: store, showing: $choosingZone)
+            } else if managingRemotes {
+                RemoteSettings(store: store, showing: $managingRemotes)
+            } else {
+                settings
+            }
+        }
+        .onAppear {
+            if store.openRemoteSettings {
+                store.closeProjectManager()
+                choosingZone = false
+                managingRemotes = true
+                store.openRemoteSettings = false
+            }
+        }
+        .onChange(of: store.openRemoteSettings) { _, open in
+            if open {
+                store.closeProjectManager()
+                choosingZone = false
+                managingRemotes = true
+                store.openRemoteSettings = false
+            }
         }
     }
 
@@ -20,8 +41,8 @@ struct AgentSettings: View {
         let available = store.available.union(store.manualAgents)
         let keys = store.ordered(available)
         let included = store.included
-        return VStack(alignment: .leading, spacing: 14) {
-            VStack(alignment: .leading, spacing: 8) {
+        return VStack(alignment: .leading, spacing: 11) {
+            VStack(alignment: .leading, spacing: 7) {
                 HStack {
                     Text("玻璃透明度").font(.headline)
                     Spacer()
@@ -75,8 +96,20 @@ struct AgentSettings: View {
                         HStack { Text("管理项目"); Image(systemName: "chevron.right") }
                     }.buttonStyle(.borderless)
                 }
+                HStack {
+                    Text("远程来源").font(.headline)
+                    Text(store.snapshot.sources.isEmpty ? "未接入" : "已启用 \(store.activeSources.count) / \(store.snapshot.sources.count)")
+                        .font(.callout).monospacedDigit().foregroundStyle(.secondary)
+                    Spacer()
+                    Button { managingRemotes = true } label: {
+                        HStack(spacing: 4) {
+                            Text("管理")
+                            Image(systemName: "chevron.right")
+                        }
+                    }.buttonStyle(.borderless)
+                }
                 if reduceTransparency { Text("系统已开启「减少透明度」，当前使用实色背景。").font(.caption) }
-            }.padding(14).glassInset()
+            }.padding(12).glassInset()
             HStack {
                 Text("统计智能体").font(.headline)
                 Spacer()

@@ -10,16 +10,6 @@ struct Dashboard: View {
             if store.visibleAgents.isEmpty && !store.busy {
                 Button("当前范围没有智能体 · 打开设置", systemImage: "gearshape") { store.settings = true }
                     .buttonStyle(.borderless).frame(height: 37)
-            } else if store.source == "gcp" {
-                HStack {
-                    AgentPicker(store: store)
-                        .frame(width: 160)
-                    Spacer()
-                    let dates = report.daily.keys.sorted()
-                    Text("\(dates.first ?? "—") 至 \(dates.last ?? "—")  ·  \(dates.count) 个活跃日")
-                        .font(.callout).foregroundStyle(.secondary)
-                }.padding(.horizontal, 10).frame(height: 37)
-                    .background(.blue.opacity(0.08), in: .rect(cornerRadius: 10))
             } else {
                 AgentPicker(store: store)
             }
@@ -67,26 +57,64 @@ struct Dashboard: View {
                     Metric(label: "用量记录", value: store.countStyle.records(total.requests), size: 18)
                     Metric(label: "缓存命中率", value: total.hit, size: 18)
                 }
-                if store.hasGCP || !store.source.isEmpty {
-                    HStack(spacing: 8) {
-                        if store.source != "gcp" {
-                            Text("本机 \(store.countStyle.tokens(total.tokens - report.gcpTokens))")
-                        }
-                        if store.source == "local" {
-                            Text("·  已排除 GCP 历史")
-                        } else if report.gcpTokens > 0 {
-                            Text("GCP \(store.countStyle.tokens(report.gcpTokens))").foregroundStyle(Color.ink)
-                        } else if let latest = report.lastGCPDay {
-                            Text("·  本期 GCP 为 0，最近记录 \(latest)")
+                HStack(spacing: 8) {
+                    if store.activeSources.isEmpty && store.source.isEmpty {
+                        Text("本机统计")
+                        Spacer()
+                        Button("接入远程来源") {
+                            store.openRemoteSettings = true
+                            store.settings = true
+                        }.buttonStyle(.borderless)
+                    } else if store.source == "local" {
+                        Text("仅本机 · 已排除 \(store.activeSources.count) 个远程来源")
+                        Spacer()
+                    } else if !store.source.isEmpty {
+                        let dates = report.daily.keys.sorted()
+                        let latest = report.lastSourceDay[store.source]
+                        Text(store.sourceName(store.source)).foregroundStyle(Color.ink)
+                        if total.tokens > 0 && !dates.isEmpty {
+                            Text("·  \(dates.first!) 至 \(dates.last!)  ·  \(dates.count) 个活跃日")
+                        } else if let latest {
+                            Text("·  本期无记录，最近 \(latest)")
                         } else {
-                            Text("·  所选智能体无 GCP 记录")
+                            Text("·  所选智能体无记录")
                         }
                         Spacer()
-                        if report.lastGCPDay != nil && report.gcpTokens == 0 && (store.days != 0 || !store.selected.isEmpty) {
+                        if total.tokens == 0 && latest != nil && (store.days != 0 || !store.selected.isEmpty) {
                             Button("看全部历史") { store.days = 0; store.selected = "" }.buttonStyle(.borderless)
                         }
-                    }.font(.caption).foregroundStyle(.secondary).monospacedDigit().frame(height: 14).padding(.top, -6)
-                }
+                    } else {
+                        let localTokens = report.sourceTokens["local"] ?? 0
+                        let breakdown = store.activeSources
+                            .map { "\($0.name)：\(store.countStyle.tokens(report.sourceTokens[$0.id] ?? 0))" }
+                            .joined(separator: "\n")
+                        Text("本机 \(store.countStyle.tokens(localTokens))")
+                        if store.activeSources.count == 1, let single = store.activeSources.first {
+                            let val = report.sourceTokens[single.id] ?? 0
+                            if val > 0 {
+                                Text("\(single.name) \(store.countStyle.tokens(val))").foregroundStyle(Color.ink).lineLimit(1)
+                            } else if let latest = report.lastSourceDay[single.id] {
+                                Text("·  本期 \(single.name) 为 0，最近 \(latest)").lineLimit(1)
+                            } else {
+                                Text("·  所选智能体无 \(single.name) 记录").lineLimit(1)
+                            }
+                        } else {
+                            if report.remoteTokens > 0 {
+                                Text("远程(\(store.activeSources.count)) \(store.countStyle.tokens(report.remoteTokens))")
+                                    .foregroundStyle(Color.ink)
+                                    .help(breakdown)
+                            } else if let latest = report.lastRemoteDay {
+                                Text("·  本期远程为 0，最近 \(latest)").help(breakdown)
+                            } else {
+                                Text("·  所选智能体无远程记录").help(breakdown)
+                            }
+                        }
+                        Spacer()
+                        if report.lastRemoteDay != nil && report.remoteTokens == 0 && (store.days != 0 || !store.selected.isEmpty) {
+                            Button("看全部历史") { store.days = 0; store.selected = "" }.buttonStyle(.borderless)
+                        }
+                    }
+                }.font(.caption).foregroundStyle(.secondary).monospacedDigit().frame(height: 14).padding(.top, -6)
                 Divider()
                 Heatmap(calendar: store.calendar, fx: store.fx, countStyle: store.countStyle, daily: report.daily, selected: $store.selected)
             }

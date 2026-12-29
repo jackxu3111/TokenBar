@@ -91,7 +91,7 @@ namespace TokenBar
             prefs.manual = true;
             if (Current().Sum.Tokens != 0) return 3;
             prefs.manual = false;
-            source = "gcp";
+            source = "remote-1";
             if (Current().Sum.Tokens != 0) return 4;
             source = "";
             custom["*"] = new[] { 2d, 4d, 0d, 0d };
@@ -116,9 +116,18 @@ namespace TokenBar
                 }
                 index++;
             }
-            rows.Add(new object[] { data.today, "claude", "demo-model", "synthetic-0002", 2, 5000, 700, 8000, 0, "gcp", false, "" });
+            rows.Add(new object[] { data.today, "claude", "demo-model", "synthetic-0002", 2, 5000, 700, 8000, 0, "remote-1", false, "" });
             rows.Add(new object[] { data.today, "claude", "demo-model", "badpid", 1, 40, 10, 5, 0, "local", false, "ABCDEF0123456789" });
             data.rows = rows.ToArray();
+            data.sources = new[]
+            {
+                new RemoteSource
+                {
+                    id = "remote-1", name = "测试云主机", kind = "ssh", enabled = true, auto_sync = true,
+                    last_sync = 1767000000, last_error = "", records = 2, endpoint = "dev@cloud-box",
+                    port = 22, python = "python3", identity = ""
+                }
+            };
             data.projects = new Dictionary<string, ProjectInfo>
             {
                 { pGit, new ProjectInfo { name = "TokenBar", kind = "git", code = "0123" } },
@@ -126,11 +135,13 @@ namespace TokenBar
             };
             data.detected = prefs.order.Take(8).ToArray();
             group = 3; projectScope = null; agent = null; days = 7; selected = null; source = "";
-            if (Current().GcpTokens != 13700) return 6;
+            if (Current().RemoteTokens != 13700) return 6;
+            group = 2;
+            if (!Current().Groups.ContainsKey("remote-1\tclaude\tsynthetic-")) return 69;
+            group = 3;
             source = "local";
-            if (Current().GcpTokens != 0) return 7;
+            if (Current().RemoteTokens != 0) return 7;
             source = "";
-
             long globalToday = Current().Today.Tokens;
             long globalModelTokens = Current().Models.Values.Sum();
             var board = Current();
@@ -228,10 +239,10 @@ namespace TokenBar
             if (projectScope != null || group != 3) return 31;
 
             days = 14; agent = "claude"; FocusProject(pGit);
-            ChangeSource("gcp");
-            if (source != "gcp" || days != 0 || group != 1 || agent != null || projectScope != null || selected != null) return 32;
+            ChangeSource("remote-1");
+            if (source != "remote-1" || days != 14 || group != 3 || agent != "claude" || projectScope != null) return 32;
             ChangeSource("local");
-            if (source != "local" || days != 14 || group != 0 || projectScope != null) return 33;
+            if (source != "local" || days != 14 || group != 3 || projectScope != null) return 33;
             source = "";
             FocusProject(pGit);
             ChangeSource("local");
@@ -249,10 +260,6 @@ namespace TokenBar
             SelectAgents(null);
             if (prefs.manual) return 38;
 
-            if (HasGcp()) return 69;
-            ApplySource("gcp");
-            if (!HasGcp() && source != "") ApplySource("");
-            if (source != "" || days != 7) return 70;
             var priceSnap = new Snapshot
             {
                 today = data.today,
@@ -291,6 +298,7 @@ namespace TokenBar
                 new { name = "settings", page = "settings", expand = true, g = 3, scope = (string)null },
                 new { name = "zone", page = "zone", expand = true, g = 3, scope = (string)null },
                 new { name = "prices", page = "prices", expand = true, g = 3, scope = (string)null },
+                new { name = "remotes", page = "remotes", expand = true, g = 3, scope = (string)null },
                 new { name = "projects", page = "main", expand = true, g = 3, scope = (string)null },
                 new { name = "project-focus", page = "main", expand = true, g = 0, scope = pGit }
             };
@@ -317,9 +325,9 @@ namespace TokenBar
             prefs.pinnedProjects.Clear();
             prefs.pinnedProjects.Add(pDir);
             expanded = true; page = "main"; group = 3; projectScope = null; agent = null; sortByCost = false; selected = null; days = 7; source = "";
-            capture("projects-pinned-windows");
+            capture("projects-pinned");
             page = "projects"; editingProjectId = null;
-            capture("project-manager-windows");
+            capture("project-manager");
             editingProjectId = pGit; Render();
             editingProjectId = null; prefs.projectAliases.Clear(); prefs.pinnedProjects.Clear();
             Close(); return 0;

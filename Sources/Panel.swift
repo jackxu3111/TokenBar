@@ -15,24 +15,27 @@ struct Panel: View {
                     Divider().frame(height: 14)
                     if store.projectScope == .all && store.agent.isEmpty {
                         Text(store.automaticAgents ? "全部智能体" : "已选 \(store.visibleAgents.count) 个").foregroundStyle(.secondary)
+                            .lineLimit(1).fixedSize(horizontal: true, vertical: false)
                     } else {
                         ReturnButton(store: store)
                     }
                 }
-                Spacer(minLength: 0).layoutPriority(-1)
-                if !store.settings && !store.pricing && (store.source == "gcp" || store.hasGCP) {
+                Spacer(minLength: 4)
+                if !store.settings && !store.pricing && (!store.activeSources.isEmpty || (!store.source.isEmpty && store.source != "local")) {
                     Picker("来源", selection: $store.source) {
                         Text("全部来源").tag("")
                         Text("仅本机").tag("local")
-                        Text("GCP 历史").tag("gcp")
-                    }.labelsHidden().frame(width: 98).controlSize(.small)
-                        .help("合并 GCP 服务器快照与 Claude 备份，离线可用")
+                        ForEach(store.activeSources) { item in
+                            Text(item.name).tag(item.id)
+                        }
+                    }.labelsHidden().frame(width: 104).controlSize(.small)
+                        .help("切换本机与已接入的远程来源，离线可用")
                 }
-                if store.busy {
+                if store.busy || store.syncingRemotes {
                     ProgressView().controlSize(.small)
                 } else {
-                    Button("刷新", systemImage: "arrow.clockwise") { Task { await store.refresh(forceFX: true) } }
-                        .labelStyle(.iconOnly).buttonStyle(.borderless).help("刷新用量和汇率")
+                    Button("刷新", systemImage: "arrow.clockwise") { Task { await store.refresh(forceFX: true, syncRemote: true) } }
+                        .labelStyle(.iconOnly).buttonStyle(.borderless).help("刷新用量、远程来源和汇率")
                 }
                 if store.managingProjects {
                     Button("返回设置", systemImage: "chevron.left", action: store.closeProjectManager)
@@ -40,7 +43,7 @@ struct Panel: View {
                 } else if !store.pricing {
                     Button(store.settings ? "完成" : "设置", systemImage: store.settings ? "checkmark" : "gearshape") {
                         store.settings.toggle()
-                    }.controlSize(.small).fixedSize().help("智能体、项目管理与玻璃透明度")
+                    }.controlSize(.small).fixedSize().help("智能体、项目管理、远程来源与玻璃透明度")
                 }
                 if !store.settings {
                     Button(store.pricing ? "返回看板" : "模型定价", systemImage: store.pricing ? "chevron.left" : "slider.horizontal.3") {
@@ -120,7 +123,7 @@ private struct ReturnButton: View {
             .background(Color.ink.opacity(0.09), in: Capsule())
             .contentShape(Capsule())
         }
-        .buttonStyle(.plain).frame(maxWidth: 140, alignment: .leading)
+        .buttonStyle(.plain).frame(maxWidth: 132, alignment: .leading)
         .accessibilityLabel("\(label)，\(action)").help("\(label) · \(action)")
     }
 }

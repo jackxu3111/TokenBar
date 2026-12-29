@@ -107,6 +107,41 @@ struct Entry: Decodable, Sendable {
     }
 }
 
+struct RemoteSource: Decodable, Sendable, Identifiable, Hashable {
+    let id: String
+    let name: String
+    let kind: String
+    let enabled: Bool
+    let autoSync: Bool
+    let lastSync: Int
+    let lastError: String
+    let records: Int
+    let endpoint: String
+    let hasToken: Bool
+    let port: Int
+    let python: String
+    let identity: String
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, kind, enabled
+        case autoSync = "auto_sync"
+        case lastSync = "last_sync"
+        case lastError = "last_error"
+        case records, endpoint
+        case hasToken = "has_token"
+        case port, python, identity
+    }
+
+    var kindLabel: String {
+        switch kind {
+        case "http": return "HTTP 接口"
+        case "ssh": return "SSH 拉取"
+        case "snapshot": return "离线快照"
+        default: return kind
+        }
+    }
+}
+
 struct Snapshot: Decodable, Sendable {
     let rows: [Entry]
     let prices: [String:[Double]]
@@ -115,10 +150,11 @@ struct Snapshot: Decodable, Sendable {
     let detected: Set<String>
     var projects: [String: ProjectInfo] = [:]
     var canonicalModels: [String: String] = [:]
+    var sources: [RemoteSource] = []
 }
 
 extension Snapshot {
-    private enum CodingKeys: CodingKey { case rows, prices, warnings, aliases, detected, projects, canonicalModels }
+    private enum CodingKeys: CodingKey { case rows, prices, warnings, aliases, detected, projects, canonicalModels, sources }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -130,6 +166,7 @@ extension Snapshot {
         let labels = try c.decodeIfPresent([String: ProjectInfo].self, forKey: .projects) ?? [:]
         projects = labels.filter { !normalizeProjectID($0.key).isEmpty }
         canonicalModels = try c.decodeIfPresent([String: String].self, forKey: .canonicalModels) ?? [:]
+        sources = try c.decodeIfPresent([RemoteSource].self, forKey: .sources) ?? []
     }
 }
 
@@ -209,8 +246,10 @@ func dayKey(_ date: Date, calendar: Calendar = .current) -> String {
 
 struct Report {
     var sum = Total()
-    var gcpTokens = 0
-    var lastGCPDay: String?
+    var sourceTokens = [String:Int]()
+    var remoteTokens = 0
+    var lastSourceDay = [String:String]()
+    var lastRemoteDay: String?
     var daily = [String:Total]()
     var groups = [String:Total]()
     var models = [String:Int]()
@@ -227,9 +266,9 @@ struct Report {
     var fallbackModels = Set<String>()
 
     init(rows: [Entry] = [], prices: [String:[Double]] = [:], days: Int = 0, selected: String = "",
-         agent: String = "", group: Int = 0, source: String = "", included: Set<String>? = nil,
-         now: Date = .now, calendar: Calendar = .current, projectScope: ProjectScope = .all,
-         sortByCost: Bool = false, projects: [String: ProjectInfo] = [:],
+         agent: String = "", group: Int = 0, source: String = "", sourceNames: [String: String] = [:],
+         included: Set<String>? = nil, now: Date = .now, calendar: Calendar = .current,
+         projectScope: ProjectScope = .all, sortByCost: Bool = false, projects: [String: ProjectInfo] = [:],
          pinnedProjects: [String] = [], aliases: [String: String] = [:],
          overrides: [String: [Double]] = [:], canonicalModels: [String: String] = [:]) {
         let end = dayKey(now, calendar: calendar)
@@ -242,10 +281,14 @@ struct Report {
                                                   aliases: aliases, canonicalModels: canonicalModels)
             if r.day == end { currentDay.add(r, rate: rate, source: priceSource) }
             guard projectScope.includes(r.project), agent.isEmpty || agent == r.app else { continue }
-            if r.source == "gcp" && r.day > (lastGCPDay ?? "") { lastGCPDay = r.day }
+            if r.source != "local" {
+                if r.day > (lastSourceDay[r.source] ?? "") { lastSourceDay[r.source] = r.day }
+                if r.day > (lastRemoteDay ?? "") { lastRemoteDay = r.day }
+            }
             daily[r.day, default: Total()].add(r, rate: rate, source: priceSource)
             guard selected.isEmpty ? (r.day >= start && r.day <= end) : r.day == selected else { continue }
-            if r.source == "gcp" { gcpTokens += value }
+            sourceTokens[r.source, default: 0] += value
+            if r.source != "local" { remoteTokens += value }
             sum.add(r, rate: rate, source: priceSource)
             if priceSource == .fallback { fallbackModels.insert(r.model) }
             let first = projectAgents[r.project] == nil
@@ -262,7 +305,11 @@ struct Report {
             let key: String
             switch group {
             case 1: key = r.model
-            case 2: key = r.app + "\t" + r.session.prefix(10)
+            case 2:
+                let sidShort = r.session.prefix(10)
+                key = source.isEmpty && r.source != "local"
+                    ? r.source + "\t" + r.app + "\t" + sidShort
+                    : r.app + "\t" + sidShort
             case 3: key = r.project
             default: key = r.app
             }

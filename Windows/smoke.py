@@ -11,7 +11,7 @@ app = Path(__file__).resolve().parents[1] / 'build/TokenBar-win-x64'
 with tempfile.TemporaryDirectory() as temp:
     root = Path(temp)
     env = dict(os.environ, USERPROFILE=temp, LOCALAPPDATA=str(root / 'Local'),
-               APPDATA=str(root / 'Roaming'), HOME=temp, TOKENBAR_ARCHIVE_INDEX='', TOKENBAR_AGY_DIR='')
+               APPDATA=str(root / 'Roaming'), HOME=temp, TOKENBAR_AGY_DIR='')
     # Keep cwd outside system Temp so project path normalization accepts it.
     project_dir = app / 'smoke-fixture-repo'
     if project_dir.exists():
@@ -34,7 +34,7 @@ with tempfile.TemporaryDirectory() as temp:
         settings = root / 'Local/TokenBar'
         (settings / 'options.json').write_text(json.dumps(dict(zone='UTC', chinese='1', cost='1', fx='7.25')))
         (settings / 'prices.json').write_text(json.dumps({'bad': [1], 'valid': [1, 2, 3, 4]}))
-        views = ('compact', 'expanded', 'settings', 'zone', 'prices', 'projects', 'project-focus', 'projects-pinned', 'project-manager')
+        views = ('compact', 'expanded', 'settings', 'zone', 'prices', 'remotes', 'projects', 'project-focus', 'projects-pinned', 'project-manager')
         for name in views:
             (app.parent / (name+'-windows.png')).unlink(missing_ok=True)
         subprocess.run([str(app/'TokenBar.exe'),'--smoke'],check=True,env=env,cwd=app,timeout=60)
@@ -43,4 +43,4 @@ with tempfile.TemporaryDirectory() as temp:
             assert image.stat().st_size > 1500, image
     finally:
         shutil.rmtree(project_dir, ignore_errors=True)
-    print('Windows dashboard read 1,500 synthetic tokens across 1 project and rendered nine views.')
+    print('Windows dashboard read 1,500 synthetic tokens across 1 project and rendered ten views.')

@@ -88,13 +88,13 @@ import Observation
         panel.present(at: anchor, on: screen)
         outsideClick = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) { [weak self] _ in
             MainActor.assumeIsolated {
-                guard let self, self.trackingMenus.isEmpty else { return }
+                guard let self, self.trackingMenus.isEmpty, !self.store.modalOpen else { return }
                 self.dismiss()
             }
         }
         escapeKey = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard event.keyCode == 53 else { return event }
-            guard let self, self.trackingMenus.isEmpty else { return event }
+            guard let self, self.trackingMenus.isEmpty, !self.store.modalOpen else { return event }
             if self.store.editingProjectID != nil {
                 self.store.editingProjectID = nil
             } else {
@@ -111,7 +111,7 @@ import Observation
                 do { try await Task.sleep(for: .milliseconds(80)) } catch { return }
                 guard let self, self.panel.isVisible, let anchor = self.buttonFrame else { return }
                 // Keep editing and sheets open until dismissed explicitly.
-                if self.store.settings || self.store.pricing || !self.trackingMenus.isEmpty ||
+                if self.store.settings || self.store.pricing || self.store.modalOpen || !self.trackingMenus.isEmpty ||
                     self.panel.attachedSheet != nil || NSEvent.pressedMouseButtons != 0 {
                     outsideSince = nil
                     continue
