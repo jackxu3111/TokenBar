@@ -41,10 +41,11 @@ subprocess.run(['dotnet',str(compiler),'-nologo','-nostdlib+','-noconfig','-targ
     '-optimize+','-deterministic+','-utf8output','-win32icon:Assets/TokenBar.ico','-win32manifest:Windows/app.manifest',
     '-out:'+str(out/'TokenBar.exe'),*['-r:'+str(refs/(a+'.dll')) for a in assemblies],
     *map(str,sorted(Path('Windows').glob('*.cs')))],check=True)
-for f in ('collect.py','README.md','LICENSE','NOTICE.md','gcp_export.py'):
+for f in ('collect.py','projects.py','README.md','LICENSE','NOTICE.md','gcp_export.py'):
     shutil.copy(f,out)
 # The embeddable runtime isolates module search paths. Keep sibling imports inside runtime.
 shutil.copy('collect.py',out/'runtime')
+shutil.copy('projects.py',out/'runtime')
 shutil.copy('import_gcp.py',out/'runtime')
 icons = out/'Icons'
 icons.mkdir()

@@ -7,7 +7,9 @@ struct AgentSettings: View {
     @State private var choosingZone = false
 
     var body: some View {
-        if choosingZone {
+        if store.managingProjects {
+            ProjectManager(store: store)
+        } else if choosingZone {
             ZonePicker(store: store, showing: $choosingZone)
         } else {
             settings
@@ -61,6 +63,16 @@ struct AgentSettings: View {
                             Text(ZonePicker.offset(TimeZone(identifier: store.zoneID) ?? .current))
                             Image(systemName: "chevron.right")
                         }
+                    }.buttonStyle(.borderless)
+                }
+                HStack {
+                    Text("项目管理").font(.headline)
+                    let pins = store.pinnedProjects.count, aliases = store.projectAliases.count
+                    Text(pins + aliases == 0 ? "自命名、置顶与排序" : "已置顶 \(pins) 个 · 自命名 \(aliases) 个")
+                        .font(.callout).foregroundStyle(.secondary)
+                    Spacer()
+                    Button { store.openProjectManager() } label: {
+                        HStack { Text("管理项目"); Image(systemName: "chevron.right") }
                     }.buttonStyle(.borderless)
                 }
                 if reduceTransparency { Text("系统已开启「减少透明度」，当前使用实色背景。").font(.caption) }

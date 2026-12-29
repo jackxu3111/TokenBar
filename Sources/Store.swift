@@ -3,14 +3,104 @@ import SwiftUI
 @MainActor @Observable final class Store {
     let fx: Exchange
     var snapshot = Snapshot(rows:[], prices:[:], warnings:[], aliases:[:], detected:[])
-    var overrides = (try? JSONDecoder().decode([String:[Double]].self,from:UserDefaults.standard.data(forKey:"rates") ?? Data())) ?? [:]
+    var overrides: [String: [Double]]
     var busy = false
     var expanded = false { didSet { if expanded != oldValue { resize?() } } }
     var pricing = false { didSet { if pricing != oldValue { resize?() } } }
-    var settings = false { didSet { if settings != oldValue { resize?() } } }
+    var settings = false {
+        didSet {
+            if !settings { closeProjectManager() }
+            if settings != oldValue { resize?() }
+        }
+    }
+    private(set) var managingProjects = false
+    var editingProjectID: String?
     var fullHeight: Bool { expanded || pricing || settings }
     private let defaults: UserDefaults
+    private let script: URL?
+    private(set) var projectAliases: [String: String] {
+        didSet { defaults.set(try? JSONEncoder().encode(projectAliases), forKey: "projectAliases") }
+    }
+    private(set) var pinnedProjects: [String] {
+        didSet { defaults.set(pinnedProjects, forKey: "pinnedProjects") }
+    }
+    @ObservationIgnored private var memoryLabels: [String: ProjectInfo] = [:]
+    @ObservationIgnored private var pendingLabelClear = false
+    var persistProjectLabels: Bool {
+        didSet {
+            guard persistProjectLabels != oldValue else { return }
+            defaults.set(persistProjectLabels, forKey: "persistProjectLabels")
+            if !persistProjectLabels {
+                memoryLabels.removeAll()
+                // A normal collection already in flight must not swallow the clear request.
+                pendingLabelClear = true
+            }
+            Task { await refresh() }
+        }
+    }
     private(set) var agentOrder: [String]
+
+    func openProjectManager(editing pid: String? = nil) {
+        settings = true
+        managingProjects = true
+        editingProjectID = pid.flatMap { normalizeProjectID($0).isEmpty ? nil : $0 }
+    }
+
+    func closeProjectManager() {
+        managingProjects = false
+        editingProjectID = nil
+    }
+
+    func setProjectAlias(_ raw: String, for pid: String) {
+        guard !normalizeProjectID(pid).isEmpty else { return }
+        let name = cleanProjectAlias(raw)
+        projectAliases[pid] = name.isEmpty ? nil : name
+    }
+
+    func clearProjectAliases() {
+        projectAliases.removeAll()
+        editingProjectID = nil
+    }
+
+    func isProjectPinned(_ pid: String) -> Bool { pinnedProjects.contains(pid) }
+
+    func togglePinProject(_ pid: String) {
+        guard !normalizeProjectID(pid).isEmpty else { return }
+        if let index = pinnedProjects.firstIndex(of: pid) {
+            pinnedProjects.remove(at: index)
+        } else {
+            pinnedProjects.insert(pid, at: 0)
+        }
+    }
+
+    func movePinnedProject(_ pid: String, by delta: Int) {
+        guard delta == -1 || delta == 1, let index = pinnedProjects.firstIndex(of: pid),
+              pinnedProjects.indices.contains(index + delta) else { return }
+        pinnedProjects.swapAt(index, index + delta)
+    }
+
+    func clearPinnedProjects() { pinnedProjects.removeAll() }
+
+    // Management covers all history, independent of the current dashboard filters.
+    var projectTotals: [String: Int] {
+        var totals = [String: Int]()
+        for row in snapshot.rows where !row.project.isEmpty {
+            totals[row.project, default: 0] += row.tokens.reduce(0, +)
+        }
+        return totals
+    }
+
+    var allProjectIDs: [String] {
+        let totals = projectTotals
+        let titles = ProjectNames(projects: snapshot.projects, aliases: projectAliases)
+        let others = Set(totals.keys).union(snapshot.projects.keys).union(projectAliases.keys).subtracting(pinnedProjects)
+        return pinnedProjects + others.sorted { lhs, rhs in
+            let a = totals[lhs, default: 0], b = totals[rhs, default: 0]
+            if a != b { return a > b }
+            let left = titles[lhs], right = titles[rhs]
+            return left == right ? lhs < rhs : left < right
+        }
+    }
 
     func ordered(_ keys: Set<String>) -> [String] {
         agentOrder.filter(keys.contains) + keys.subtracting(agentOrder).sorted()
@@ -57,7 +147,7 @@ import SwiftUI
         }
         automaticAgents = keys == nil
         defaults.set(!automaticAgents, forKey: "manualAgentMode")
-        showAgents()
+        validateFilters()
     }
 
     var panelHeight: CGFloat { fullHeight ? 686 : 427 }
@@ -79,28 +169,63 @@ import SwiftUI
         group = 0
     }
 
+    func focusProject(_ pid: String) {
+        if projectScope == .all { priorAgentBeforeProject = agent }
+        let id = normalizeProjectID(pid)
+        projectScope = id.isEmpty ? .unknown : .project(id)
+        group = 0
+    }
+
+    func exitProject() {
+        guard projectScope != .all else { return }
+        projectScope = .all
+        group = 3
+        agent = visibleAgents.contains(priorAgentBeforeProject) ? priorAgentBeforeProject : ""
+        priorAgentBeforeProject = ""
+    }
+
+    func selectGroup(_ value: Int) {
+        if projectScope != .all {
+            if value == 3 { exitProject(); return }
+            if value == 0 { showAgents(); return }
+        }
+        group = value
+    }
+
+    private func validateFilters() {
+        if !agent.isEmpty && !visibleAgents.contains(agent) { agent = "" }
+        // An empty day or an agent with no activity in the project is still a valid focus.
+        guard case .project(let pid) = projectScope else { return }
+        let agents = included
+        if !snapshot.rows.contains(where: {
+            $0.project == pid && agents.contains($0.app) && (source.isEmpty || $0.source == source)
+        }) { exitProject() }
+    }
+
     var updated: Date?
     var error = ""
     var source = "" {
         didSet {
             guard source != oldValue else { return }
-            if !agent.isEmpty && !visibleAgents.contains(agent) { agent = "" }
-            if source == "gcp" {
+            if source == "gcp" || oldValue == "gcp" {
                 selected = ""
-                showAgents()
-                priorDays = days
-                days = 0
-                group = 1
-            } else if oldValue == "gcp" {
-                selected = ""
-                showAgents()
-                days = priorDays
+                projectScope = .all
+                agent = ""
+                priorAgentBeforeProject = ""
+                if source == "gcp" { priorDays = days }
+                days = source == "gcp" ? 0 : priorDays
+                group = source == "gcp" ? 1 : 0
+            } else {
+                validateFilters()
             }
         }
     }
     private var priorDays = 7
+    private var priorAgentBeforeProject = ""
     var days = 7
-    var group = 0
+    var group = 3
+    private(set) var projectScope: ProjectScope = .all
+    var sortByCost = false
     var agent = ""
     var selected = ""
     var rates: [String:[Double]] {
@@ -110,7 +235,12 @@ import SwiftUI
         }
         return rates
     }
-    var report: Report { Report(rows:snapshot.rows, prices:rates,days:days,selected:selected,agent:agent,group:group,source:source,included:automaticAgents ? nil : manualAgents,calendar:calendar) }
+    var report: Report {
+        Report(rows: snapshot.rows, prices: rates, days: days, selected: selected, agent: agent,
+               group: group, source: source, included: automaticAgents ? nil : manualAgents,
+               calendar: calendar, projectScope: projectScope, sortByCost: sortByCost, projects: snapshot.projects,
+               pinnedProjects: pinnedProjects, aliases: projectAliases)
+    }
     var today: Int { report.today }
     var showCost: Bool {
         didSet { defaults.set(showCost, forKey: "menuCost") }
@@ -140,8 +270,19 @@ import SwiftUI
     }
 
 
-    init(fx: Exchange = Exchange(), automatic: Bool = true, defaults: UserDefaults = .standard) {
+    init(fx: Exchange = Exchange(), automatic: Bool = true, defaults: UserDefaults = .standard,
+         script: URL? = Bundle.main.url(forResource: "collect", withExtension: "py")) {
         self.defaults = defaults
+        self.script = script
+        overrides = (try? JSONDecoder().decode([String: [Double]].self, from: defaults.data(forKey: "rates") ?? Data())) ?? [:]
+        persistProjectLabels = defaults.object(forKey: "persistProjectLabels") as? Bool ?? true
+        let storedAliases = defaults.data(forKey: "projectAliases") ?? Data()
+        let aliases = (try? JSONDecoder().decode([String: String].self, from: storedAliases)) ?? [:]
+        projectAliases = aliases.mapValues(cleanProjectAlias).filter { !normalizeProjectID($0.key).isEmpty && !$0.value.isEmpty }
+        var seenPins = Set<String>()
+        pinnedProjects = (defaults.stringArray(forKey: "pinnedProjects") ?? []).filter {
+            !normalizeProjectID($0).isEmpty && seenPins.insert($0).inserted
+        }
         showCost = defaults.bool(forKey: "menuCost")
         let id = defaults.string(forKey: "reportZone") ?? "Asia/Shanghai"
         zoneID = id
@@ -168,13 +309,13 @@ import SwiftUI
 
     func save(_ model: String, _ values: [Double]?) {
         overrides[model] = values
-        UserDefaults.standard.set(try? JSONEncoder().encode(overrides),forKey:"rates")
+        defaults.set(try? JSONEncoder().encode(overrides),forKey:"rates")
     }
-    static func collect(at script: URL, zone target: TimeZone) async throws -> Snapshot {
+    static func collect(at script: URL, zone target: TimeZone, persistProjectLabels: Bool = true) async throws -> Snapshot {
         try await Task.detached(priority:.utility) {
                 let p = Process(), pipe = Pipe()
                 p.executableURL = URL(fileURLWithPath:"/usr/bin/python3")
-                p.arguments = ["-I",script.path,target.identifier]
+                p.arguments = ["-I",script.path,target.identifier] + (persistProjectLabels ? [] : ["--no-project-labels"])
                 p.standardOutput = pipe
                 try p.run()
                 let data = pipe.fileHandleForReading.readDataToEndOfFile()
@@ -184,21 +325,41 @@ import SwiftUI
             }.value
     }
 
+    private func restoreMemoryLabels(in loaded: inout Snapshot) {
+        for (pid, info) in loaded.projects {
+            if !info.name.isEmpty {
+                memoryLabels[pid] = info
+            } else if let previous = memoryLabels[pid] {
+                // Keep this snapshot's collision-free code and kind.
+                loaded.projects[pid]?.name = previous.name
+            }
+        }
+        for row in loaded.rows where !row.project.isEmpty && loaded.projects[row.project] == nil {
+            loaded.projects[row.project] = memoryLabels[row.project]
+        }
+    }
+
     func refresh(forceFX: Bool = false) async {
         Task { await fx.refresh(force: forceFX) }
         guard !busy else { return }
         busy = true
         let target = requestedZone
+        let persist = persistProjectLabels && !pendingLabelClear
+        pendingLabelClear = false
         defer {
             busy = false
-            if requestedZone != target { Task { await refresh() } }
+            if requestedZone != target || persist != persistProjectLabels || pendingLabelClear {
+                Task { await refresh() }
+            }
         }
         do {
-            let loaded = try await Self.collect(at: Bundle.main.url(forResource: "collect", withExtension: "py")!, zone: target)
-            guard requestedZone == target else { return }
+            guard let script else { throw CocoaError(.fileNoSuchFile) }
+            var loaded = try await Self.collect(at: script, zone: target, persistProjectLabels: persist)
+            guard requestedZone == target, persist == persistProjectLabels, !pendingLabelClear else { return }
+            if !persist { restoreMemoryLabels(in: &loaded) }
             snapshot = loaded
             zone = target
-            if !agent.isEmpty && !visibleAgents.contains(agent) { showAgents() }
+            validateFilters()
             updated = .now
             error = snapshot.warnings.isEmpty ? "" : "部分记录异常 " + snapshot.warnings.joined(separator:", ")
         } catch { self.error = "读取失败，请检查 Python 和本地日志权限" }

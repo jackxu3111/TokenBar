@@ -1,13 +1,18 @@
 """Local usage importer. Never persist prompts, responses, credentials or project paths."""
+import argparse
+from contextlib import closing
 import csv
 import datetime as dt
 import hashlib
+import importlib.util
 import json
+import ntpath
 import os
 from pathlib import Path
 import re
 import sqlite3
 import sys
+import time
 from zoneinfo import ZoneInfo
 
 HOME = Path.home()
@@ -40,9 +45,9 @@ def normalize(model):
     return re.sub(r'^deepseek-v4\.1-flash(?:-sg|-\d{4})?$', 'deepseek-v4.1-flash', name)
 
 
-def history():
+def history(observe=None):
     # Keep daily rollups and unexpired rows from the same SQLite snapshot.
-    with readonly(CC) as db:
+    with closing(readonly(CC)) as db:
         db.execute('begin')
         prices = {k.lower(): list(map(float, v)) for k, _, *v in db.execute('select * from model_pricing')}
         cut = dict(db.execute('select app_type,max(created_at) from proxy_request_logs group by 1'))
@@ -63,7 +68,9 @@ def history():
                 from {table} group by 1,2,3,4"""):
                 rows.append([date, app, normalize(model), digest(session) if session else '', *numbers])
         seen = [digest('claude:'+sid+':'+key[8:]) for sid,key in db.execute(
-            "select session_id,request_id from proxy_request_logs where app_type='claude' and request_id like 'session:%'")]
+            "select session_id,request_id from proxy_request_logs where app_type='claude' and session_id is not null and request_id like 'session:%'")]
+        if observe:
+            observe(db)
         return rows, cut, prices, seen
 
 
@@ -115,14 +122,14 @@ def files():
                     yield 'agy',path
 
 
-def scan(db, cut):
+def scan(db, cut, pending):
     detected = set()
     def add(app, when, session, key, model, *nums):
         t = stamp(when)
         if t <= cut.get(app,0) or not any(nums):
             return
-        db.execute('insert or replace into tail values(?,?,?,?,?,?,?,?,?)',
-                   (digest(f'{app}:{session}:{key}'),t,app,normalize(model),digest(str(session)),*[int(n or 0) for n in nums]))
+        pending['tail'].append((digest(f'{app}:{session}:{key}'),t,app,normalize(model),
+                                digest(str(session)),*[int(n or 0) for n in nums]))
 
     for app,path in files():
         try:
@@ -154,12 +161,12 @@ def scan(db, cut):
                             continue
                         except (KeyError,ValueError,TypeError,AttributeError):
                             warnings.add(app)
-            db.execute('insert or replace into scanned values(?,?)',(key,stat.st_mtime_ns))
+            pending['scanned'].append((key, stat.st_mtime_ns))
         except (OSError,ValueError,KeyError,TypeError):
             warnings.add(app)
     if OC.exists():
         try:
-            with readonly(OC) as source:
+            with closing(readonly(OC)) as source:
                 detected.add('opencode')
                 for sid,key,t,data in source.execute("""select session_id,id,time_created,data from session_message
                     where type in ('assistant','compaction') and time_created>=?""",(cut.get('opencode',0)*1000,)):
@@ -177,13 +184,14 @@ def create_remote_table(db):
     db.execute("create table if not exists gcp_remote(id primary key,t,sid,model,i,o,r,w,app)")
 
 
-def backup_rows(db, seen, zone=None):
+def read_backup(db):
     # This archive predates the CC Switch cutoff. Never apply the live-log cursor here.
     root = HOME / 'Claude-Backup/按项目分类'
     index = root / '会话来源索引.csv'
     db.execute('create table if not exists gcp_cache(id integer primary key, signature text, data text)')
     cached = db.execute('select signature,data from gcp_cache where id=1').fetchone()
     events = json.loads(cached[1]) if cached else {}
+    update = None
     create_remote_table(db)
     try:
         with index.open(encoding='utf-8-sig',newline='') as stream:
@@ -191,6 +199,8 @@ def backup_rows(db, seen, zone=None):
                      if row['类别']=='主会话' and '/projects/-home-dev-projects-' in row['原始路径']}
         files = []
         for name,checksum in sorted(paths.items()):
+            if ntpath.splitdrive(name)[0] or name.startswith(('/', '\\')):
+                raise ValueError('unexpected backup path')
             path = (root/name).resolve()
             if root.resolve() not in path.parents or path.suffix != '.jsonl':
                 raise ValueError('unexpected backup path')
@@ -216,32 +226,45 @@ def backup_rows(db, seen, zone=None):
                     if not any(nums):
                         continue
                     token_id = digest('claude:'+sid+':'+key)
-                    row = [stamp(when),digest(sid),normalize(model),*nums]
+                    row = [stamp(when),digest(sid),normalize(model),*(n or 0 for n in nums)]
                     # Stream fragments share a message ID. Prefer the final usage snapshot.
                     if token_id not in fresh or row[0] >= fresh[token_id][0]:
                         fresh[token_id] = row
             if cached and not fresh:
                 raise ValueError('empty archive')
-            db.execute('insert or replace into gcp_cache values(1,?,?)',(signature,json.dumps(fresh)))
+            update = (signature,json.dumps(fresh))
             events = fresh
     except FileNotFoundError:
         if cached or index.is_file():
             warnings.add("GCP 备份文件缺失")
     except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError):
         warnings.add('GCP 备份校验失败' + ('，显示缓存' if cached else ''))
+    return events, update
+
+
+def backup_rows(db, seen, zone=None, prepared=None, evidence=None):
+    events, update = read_backup(db) if prepared is None else prepared
+    if update:
+        db.execute('insert or replace into gcp_cache values(1,?,?)', update)
     excluded = set(seen)
     excluded.update(key for key, in db.execute("select id from tail where app in ('claude','agy')"))
     for row in events.values():
         row.append('claude')
+    backed = set(events)
     for key,t,sid,model,i,o,r,w,app in db.execute('select * from gcp_remote'):
         if key not in events or t >= events[key][0]:
-            events[key] = [t,sid,model,i,o,r,w,app]
+            remote = [t,sid,model,i,o,r,w,app]
+            if events.get(key) != remote:
+                backed.discard(key)
+            events[key] = remote
     grouped = {}
     for key,(t,sid,model,*nums,app) in events.items():
         if key in excluded:
             continue
         day = dt.datetime.fromtimestamp(t,zone).date().isoformat()
         group = (day,app,model,sid)
+        if evidence is not None:
+            evidence.append((group, key if key in backed else '', (1,*nums)))
         counts = grouped.setdefault(group,[0]*5)
         for i,n in enumerate([1,*nums]):
             counts[i] += n
@@ -251,15 +274,11 @@ def backup_rows(db, seen, zone=None):
 MUSE = {'muse-ember', 'muse-ember-1.0'}
 
 
-def muse_tiers(rows, zone=None):
-    """Reconcile per-request thresholds against archived totals without adding any usage."""
-    targets = [r for r in rows if r[1] == 'opencode' and r[2] in MUSE]
-    if not targets:
-        return rows
+def muse_buckets(zone):
     buckets = {}
     if OC.exists():
         try:
-            with readonly(OC) as db:
+            with closing(readonly(OC)) as db:
                 for timestamp,sid,model,payload in db.execute("""
                     select time_created/1000,session_id,
                         json_extract(data,'$.model.id'),json_extract(data,'$.tokens')
@@ -279,6 +298,13 @@ def muse_tiers(rows, zone=None):
                             pair[long][n] += v
         except (sqlite3.Error,KeyError,ValueError,TypeError):
             buckets.clear()
+    return buckets
+
+
+def muse_tiers(rows, zone=None, buckets=None):
+    """Reconcile per-request thresholds against archived totals without adding any usage."""
+    if buckets is None:
+        buckets = muse_buckets(zone)
     result = []
     for r in rows:
         if r[1] != 'opencode' or r[2] not in MUSE:
@@ -389,32 +415,104 @@ def group_days(rows, zone):
     return [[*key,*values] for key,values in grouped.items()]
 
 
-def main(zone=None):
+def load_projects():
+    path = Path(__file__).resolve().with_name('projects.py')
+    spec = importlib.util.spec_from_file_location('tokenbar_projects', path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def main(zone=None, labels=True):
     os.umask(0o077)
     ROOT.mkdir(parents=True,exist_ok=True)
-    db=sqlite3.connect(ROOT/'usage.sqlite')
+    with closing(sqlite3.connect(ROOT/'usage.sqlite')) as db:
+        snapshot(db, zone, labels)
+
+
+def snapshot(db, zone, labels):
     db.executescript("""create table if not exists tail(id primary key,t,app,model,sid,i,o,r,w);
         create table if not exists scanned(id primary key,modified);
         create table if not exists baseline(id primary key,data);""")
-    saved=db.execute('select data from baseline where id=1').fetchone()
-    rows,cut,prices,seen=(json.loads(saved[0])+[[]])[:4] if saved else ([],{}, {},[])
+    if not labels and db.execute("select 1 from sqlite_master where type='table' and name='project_labels'").fetchone():
+        with db:
+            db.execute('delete from project_labels')
+            if db.execute("select 1 from sqlite_master where type='table' and name='project_meta_state'").fetchone():
+                db.execute('update project_meta_state set labels_enabled=0')
+    meta = observed = None
+    try:
+        projects = load_projects()
+        meta = projects.Metadata(db, HOME, OC, labels, warnings)
+    except Exception:
+        warnings.add('项目元数据不可用')
+
+    def observe(source):
+        nonlocal observed
+        if meta is not None:
+            try:
+                observed = projects.capture(source, normalize)
+            except Exception:
+                warnings.add('项目归档暂不可用')
+
+    saved = db.execute('select data from baseline where id=1').fetchone()
+    before = saved[0] if saved else ''
+    rows,cut,prices,seen = (json.loads(before)+[[]])[:4] if before else ([],{}, {},[])
+    after = before
     if CC.exists():
         try:
-            current=history()
-            if sum(r[4] for r in current[0]) >= sum(r[4] for r in rows):
-                rows,cut,prices,seen=current
-                db.execute('insert or replace into baseline values(1,?)',(json.dumps(current),))
+            current = history(observe)
+            if (sum(r[4] for r in current[0]) >= sum(r[4] for r in rows)
+                    and all(current[1].get(app, 0) >= limit for app, limit in cut.items())):
+                rows,cut,prices,seen = current
+                after = json.dumps(current)
+            else:
+                observed = None
+                warnings.add('CC Switch 快照回退')
         except (sqlite3.Error,ValueError):
+            observed = None
             warnings.add('CC Switch')
-    detected=scan(db,cut)
-    for app,limit in cut.items():
-        db.execute('delete from tail where app=? and t<=?',(app,limit))
-    db.executemany('delete from tail where id=?', ((k,) for k in seen))
-    rows = group_days(rows,zone)
-    rows.extend(backup_rows(db,seen,zone))
-    db.commit()
-    rows.extend(group_days(db.execute("select t,app,model,sid,1,i,o,r,w from tail"),zone))
-    rows=muse_tiers(rows,zone)
+
+    # Read external files before taking the cache write lock.
+    pending = {'tail': [], 'scanned': []}
+    detected = scan(db, cut, pending)
+    prepared = read_backup(db)
+    has_muse = (any(r[1]=='opencode' and r[2] in MUSE for r in rows)
+                or any(r[2]=='opencode' and r[3] in MUSE for r in pending['tail'])
+                or db.execute("select 1 from tail where app='opencode' and model in (?,?) limit 1", tuple(MUSE)).fetchone())
+    buckets = muse_buckets(zone) if has_muse else {}
+    gcp, catalog = [], {}
+    with db:
+        db.execute('begin immediate')
+        if db.execute('select data from baseline where id=1').fetchone() != saved:
+            raise sqlite3.OperationalError('snapshot changed during refresh')
+        if after != before:
+            db.execute('insert or replace into baseline values(1,?)', (after,))
+        db.executemany('insert or replace into tail values(?,?,?,?,?,?,?,?,?)', pending['tail'])
+        db.executemany('insert or replace into scanned values(?,?)', pending['scanned'])
+        for app, limit in cut.items():
+            db.execute('delete from tail where app=? and t<=?',(app,limit))
+        db.executemany('delete from tail where id=?', ((k,) for k in seen))
+        rows = group_days(rows,zone)
+        rows.extend(backup_rows(db,seen,zone,prepared,gcp))
+        tail = db.execute('select id,t,app,model,sid,i,o,r,w from tail').fetchall()
+        tail_rows = group_days(((t,a,m,s,1,*v) for _,t,a,m,s,*v in tail),zone)
+        rows = muse_tiers(rows,zone,buckets)
+        tail_start = len(rows)
+        rows.extend(muse_tiers(tail_rows, zone, buckets))
+        if meta is not None:
+            db.execute('savepoint attribution')
+            try:
+                now = int(time.time())
+                meta.save(db, now)
+                projects.reconcile(db, observed, meta, digest(before), digest(after), now)
+                rows, catalog = projects.annotate(db, meta, rows, tail, gcp, tail_start, zone)
+            except Exception:
+                db.execute('rollback to attribution')
+                warnings.add('项目归属暂不可用')
+                meta = None
+            db.execute('release attribution')
+        if meta is None:
+            rows = [[*r[:9],r[9] if len(r)>9 else 'local',bool(r[10]) if len(r)>10 else False,''] for r in rows]
     rates,aliases=resolve_prices((r[2] for r in rows), prices)
     # Keep fallback separate so unmatched models remain identifiable in Pricing.
     flash = prices.get('deepseek-v4-flash') or []
@@ -422,9 +520,13 @@ def main(zone=None):
     aliases['*'] = 'deepseek-v4-flash'
     now = dt.datetime.now(zone)
     print(json.dumps(dict(clock=now.strftime("%H:%M:%S"), today=now.date().isoformat(),
-                          rows=rows, detected=detected, prices=rates, aliases=aliases,
+                          rows=rows, projects=catalog, detected=detected, prices=rates, aliases=aliases,
                           warnings=sorted(warnings))))
 
 
 if __name__=='__main__':
-    main(ZoneInfo(sys.argv[1]) if len(sys.argv)>1 and sys.argv[1] != "local" else None)
+    parser = argparse.ArgumentParser()
+    parser.add_argument('zone', nargs='?', default='local')
+    parser.add_argument('--no-project-labels', action='store_true')
+    args = parser.parse_args()
+    main(ZoneInfo(args.zone) if args.zone != 'local' else None, not args.no_project_labels)

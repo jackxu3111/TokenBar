@@ -132,12 +132,13 @@ namespace TokenBar
         {
             prefs.manual = ids != null;
             if (ids != null) prefs.selected = ids.Distinct().ToList();
-            agent = null; group = 0; Save(); Render();
+            ValidateFilters();
+            Save(); Render();
         }
         void SettingsPage()
         {
             var p = canvas;
-            Box(p, 18, 53, 528, 181, Soft, 14);
+            Box(p, 18, 53, 528, 214, Soft, 14);
             TextAt(p, "玻璃透明度", 31, 65, 120, 14, Ink, true);
             var pct = TextAt(p, prefs.transparency.ToString("P0"), 360, 65, 75, 12, Muted);
             Chip(p, "恢复默认", 442, 62, 87, () => { prefs.transparency = .56; Save(); Render(); });
@@ -163,18 +164,22 @@ namespace TokenBar
             Segments(p, 284, 156, 245, new[] { "今日 Token", "今日费用" }, prefs.cost ? 1 : 0, i => { prefs.cost = i == 1; Save(); Render(); });
             TextAt(p, "统计时区", 31, 192, 110, 13, Ink, true); TextAt(p, data.today, 134, 192, 125, 12, Muted);
             Chip(p, ZoneName(prefs.zone) + "   ›", 284, 189, 243, () => { page = "zone"; Render(); });
+            TextAt(p, "项目管理", 31, 225, 90, 13, Ink, true);
+            int pinnedCount = prefs.pinnedProjects.Count, aliasCount = prefs.projectAliases.Count;
+            TextAt(p, pinnedCount + aliasCount == 0 ? "自命名、置顶与排序" : "已置顶 " + pinnedCount + " 个 · 自命名 " + aliasCount + " 个", 134, 225, 245, 12, Muted);
+            Chip(p, "管理项目   ›", 390, 222, 137, () => OpenProjectManager());
             var available = Available();
             var keys = prefs.order.Where(k => available.Contains(k) || prefs.selected.Contains(k)).ToArray();
-            TextAt(p, "统计智能体", 20, 250, 128, 15, Ink, true);
-            Segments(p, 337, 247, 209, new[] { "自动识别", "手动选择" }, prefs.manual ? 1 : 0, i =>
+            TextAt(p, "统计智能体", 20, 283, 128, 15, Ink, true);
+            Segments(p, 337, 280, 209, new[] { "自动识别", "手动选择" }, prefs.manual ? 1 : 0, i =>
                 SelectAgents(i == 0 ? null : prefs.selected.Count > 0 ? prefs.selected.ToArray() : available));
-            TextAt(p, prefs.manual ? "仅统计勾选的智能体，取消勾选保留原记录。" : "自动纳入新发现的日志和历史记录。点击智能体可切换到手动选择。", 20, 281, 523, 12, Muted);
-            TextAt(p, $"已选 {(prefs.manual ? prefs.selected.Count : available.Length)} / {keys.Length}", 20, 314, 95, 12, Ink, true);
-            Chip(p, "恢复图标顺序", 121, 309, 111, () => { prefs.order = Names.Keys.Concat(keys).Distinct().ToList(); Save(); Render(); });
-            Chip(p, $"仅选本机日志（{data.detected.Length}）", 238, 309, 157, () => SelectAgents(data.detected));
-            Chip(p, "全选", 401, 309, 69, () => SelectAgents(available));
-            Chip(p, "清空", 476, 309, 69, () => SelectAgents(new string[0]));
-            var list = Scroll(17, 346, 530, 285);
+            TextAt(p, prefs.manual ? "仅统计勾选的智能体，取消勾选保留原记录。" : "自动纳入新发现的日志和历史记录。点击智能体可切换到手动选择。", 20, 314, 523, 12, Muted);
+            TextAt(p, $"已选 {(prefs.manual ? prefs.selected.Count : available.Length)} / {keys.Length}", 20, 347, 95, 12, Ink, true);
+            Chip(p, "恢复图标顺序", 121, 342, 111, () => { prefs.order = Names.Keys.Concat(keys).Distinct().ToList(); Save(); Render(); });
+            Chip(p, $"仅选本机日志（{data.detected.Length}）", 238, 342, 157, () => SelectAgents(data.detected));
+            Chip(p, "全选", 401, 342, 69, () => SelectAgents(available));
+            Chip(p, "清空", 476, 342, 69, () => SelectAgents(new string[0]));
+            var list = Scroll(17, 379, 530, 252);
             var grid = new System.Windows.Controls.Primitives.UniformGrid { Columns = 2 };
             list.Children.Add(grid);
             foreach (var key in keys)

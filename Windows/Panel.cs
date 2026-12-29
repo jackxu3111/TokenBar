@@ -106,12 +106,15 @@ namespace TokenBar
             var p = canvas = new Canvas { Width = 562, Height = height - 2 };
             frame.Child = p; frame.Margin = new Thickness(8);
             Put(p, Logo("TokenBar", 32), 14, 10, 32, 32);
-            TextAt(p, page == "main" ? "TokenBar" : page == "prices" ? "模型定价" : page == "zone" ? "统计时区" : "设置", 51, 14, 94, 17, Ink, true);
+            TextAt(p, page == "main" ? "TokenBar" : page == "prices" ? "模型定价" : page == "zone" ? "统计时区" : page == "projects" ? "项目管理" : "设置", 51, 14, 94, 17, Ink, true);
             var report = Current();
             if (page == "main")
             {
-                if (agent == null) TextAt(p, prefs.manual ? "已选 " + VisibleAgents().Length + " 个" : "全部智能体", 145, 18, 110, 12, Muted);
-                else Chip(p, "‹ " + NameOf(agent), 139, 14, 118, () => { agent = null; group = 0; Render(); });
+                if (projectScope != null)
+                    Chip(p, "‹ " + Snapshot.ProjectLabel(projectScope, data.projects, prefs.projectAliases), 139, 14, 118, () => { ExitProject(); Render(); });
+                else if (agent != null)
+                    Chip(p, "‹ " + NameOf(agent), 139, 14, 118, () => { agent = null; group = 0; Render(); });
+                else TextAt(p, prefs.manual ? "已选 " + VisibleAgents().Length + " 个" : "全部智能体", 145, 18, 112, 12, Muted);
                 if (data.rows.Any(r => r.Length > 9 && (string)r[9] == "gcp"))
                 {
                     var selector = Put(p, new ComboBox
@@ -130,13 +133,16 @@ namespace TokenBar
             }
             else
             {
-                Chip(p, page == "zone" ? "返回设置" : "完成", 463, 14, 82, () =>
+                Chip(p, page == "zone" || page == "projects" ? "返回设置" : "完成", 463, 14, 82, () =>
                 {
-                    page = page == "zone" ? "settings" : "main"; Render();
+                    if (page == "zone" || page == "projects") { page = "settings"; editingProjectId = null; }
+                    else page = "main";
+                    Render();
                 }, true);
                 if (page == "settings") SettingsPage();
                 if (page == "zone") ZonePage();
                 if (page == "prices") Prices(report);
+                if (page == "projects") ProjectsPage();
             }
             if (height > 427) Footer();
             else if (error != "") TextAt(p, error, 18, 393, 182, 11, Brushes.DarkRed).ToolTip = error;
@@ -144,10 +150,19 @@ namespace TokenBar
         }
         void ChangeSource(string next)
         {
-            if (next == "gcp") { prior = days; days = 0; group = 1; agent = null; selected = null; }
-            else if (source == "gcp") { days = prior; group = 0; agent = null; selected = null; }
+            if (next == source) return;
+            if (next == "gcp")
+            {
+                prior = days; days = 0; group = 1; agent = null; selected = null;
+                projectScope = null; priorAgentBeforeProject = "";
+            }
+            else if (source == "gcp")
+            {
+                days = prior; group = 0; agent = null; selected = null;
+                projectScope = null; priorAgentBeforeProject = "";
+            }
             source = next;
-            if (!VisibleAgents().Contains(agent)) agent = null;
+            ValidateFilters();
             Render();
         }
         void Overview(Report r)
@@ -218,46 +233,145 @@ namespace TokenBar
                 cell.MouseLeftButtonUp += (s, e) => { selected = d == selected ? null : (DateTime?)d; Render(); };
             }
         }
+        void SortHeader(Canvas p, string title, double x, double w, bool active, Action click)
+        {
+            var label = TextAt(p, active ? title + " ↓" : title, x, 426, w, 12, active ? Blue : Muted, false, TextAlignment.Right);
+            label.Cursor = Cursors.Hand; label.Focusable = true;
+            label.ToolTip = "按" + title + "降序排列";
+            System.Windows.Automation.AutomationProperties.SetName(label, title);
+            label.MouseLeftButtonUp += (s, e) => { e.Handled = true; click(); };
+            label.KeyDown += (s, e) => { if (e.Key == Key.Enter || e.Key == Key.Space) { e.Handled = true; click(); } };
+        }
         void Ranking(Report report)
         {
-            Segments(canvas, 23, 422, 191, new[] { "智能体", "模型", "会话" }, group, i => { group = i; Render(); });
-            TextAt(canvas, "Token", 306, 426, 62, 12, Muted, false, TextAlignment.Right);
+            int[] values = { 3, 0, 1, 2 };
+            Segments(canvas, 23, 422, 224, new[] { "项目", "智能体", "模型", "会话" }, Array.IndexOf(values, group),
+                i => { SelectGroup(values[i]); Render(); });
+            SortHeader(canvas, "Token", 306, 62, !sortByCost, () => { sortByCost = false; Render(); });
             TextAt(canvas, "占比", 372, 426, 57, 12, Muted, false, TextAlignment.Right);
-            TextAt(canvas, "API 估值", 439, 426, 86, 12, Muted, false, TextAlignment.Right);
+            SortHeader(canvas, "API 估值", 439, 86, sortByCost, () => { sortByCost = true; Render(); });
             var list = Scroll(18, 452, 527, 155);
-            int index = 0;
-            foreach (var pair in report.Groups.OrderByDescending(x => x.Value.Tokens))
+            var rows = report.OrderedGroups(group, sortByCost, prefs.pinnedProjects);
+            bool pinnedSeen = false, pinnedDividerDrawn = false;
+            foreach (var pair in rows)
             {
+                string key = pair.Key;
                 var t = pair.Value;
                 double share = (double)t.Tokens / Math.Max(1, report.Sum.Tokens);
                 var row = new Canvas { Width = 510, Height = 31, Background = Brushes.Transparent, HorizontalAlignment = HorizontalAlignment.Left };
                 list.Children.Add(row);
+                string title = key;
+                bool unknown = group == 3 && key == "";
+                bool pinned = group == 3 && !unknown && IsProjectPinned(key);
+                if (pinned) pinnedSeen = true;
                 if (group == 0)
                 {
-                    Put(row, Logo(pair.Key, 18), 4, 6, 18, 18);
+                    Put(row, Logo(key, 18), 4, 6, 18, 18);
+                    title = NameOf(title);
                     row.Cursor = Cursors.Hand;
-                    row.MouseLeftButtonUp += (s, e) => { agent = pair.Key; group = 1; Render(); };
+                    row.MouseLeftButtonUp += (s, e) => { agent = key; group = 1; Render(); };
+                }
+                else if (group == 2)
+                {
+                    string[] parts = key.Split('\t');
+                    string app = parts[0], session = parts.Length > 1 ? parts[1] : "";
+                    title = NameOf(app) + " · " + (session.Length == 0 ? "历史汇总" : session);
+                }
+                else if (group == 3)
+                {
+                    if (unknown) TextAt(row, "○", 4, 5, 20, 13, Muted, false, TextAlignment.Center);
+                    else if (pinned) Put(row, PinGlyph(Blue, true), 7, 8, 14, 14);
+                    else Put(row, FolderGlyph(Blue), 7, 8, 14, 14);
+                    title = Snapshot.ProjectLabel(key, data.projects, prefs.projectAliases);
+                    if (unknown) Box(row, 4, 0, 502, 1, ColorOf("330E3362"), 0);
+                    else if (!pinned && pinnedSeen && !pinnedDividerDrawn)
+                    {
+                        Box(row, 4, 0, 502, 1, ColorOf("330E3362"), 0);
+                        pinnedDividerDrawn = true;
+                    }
+                    row.Cursor = Cursors.Hand;
+                    row.MouseLeftButtonUp += (s, e) => { FocusProject(key); Render(); };
+                    if (!unknown) row.ContextMenu = ProjectContextMenu(key);
                 }
                 row.MouseEnter += (s, e) => row.Background = Hover;
                 row.MouseLeave += (s, e) => row.Background = Brushes.Transparent;
-                row.ToolTip = $"{pair.Key} · {t.Tokens:N0} Token · {t.Records:N0} 条记录";
-                string title = pair.Key;
-                if (group == 0) title = NameOf(title);
-                int end = title.IndexOf(' ');
-                if (group == 2 && end > 0)
-                    title = NameOf(title.Substring(0, end)) + title.Substring(end);
-                TextAt(row, title, group == 0 ? 30 : 4, 6, group == 0 ? 130 : 184);
+                string tip = title + " · " + t.Tokens.ToString("N0") + " Token · " + t.Records.ToString("N0") + " 条记录" +
+                    " · 缓存命中率 " + (t.Input == 0 ? "—" : (100.0 * t.Cached / t.Input).ToString("0.0") + "%");
+                if (group == 3)
+                {
+                    ProjectInfo info = null;
+                    string kind = key != "" && data.projects != null && data.projects.TryGetValue(key, out info) && info != null ? info.kind : "";
+                    string typeText = unknown ? "未归类（含历史汇总或无目录记录）" : kind == "git" ? "Git 仓库" :
+                        kind == "gcp" ? "GCP 云端项目" : "工作目录（按启动目录统计，可能包含多个项目）";
+                    string alias;
+                    if (!unknown && info != null && !String.IsNullOrEmpty(info.name) &&
+                        prefs.projectAliases.TryGetValue(key, out alias) && !String.IsNullOrEmpty(alias) && alias != info.name)
+                        typeText += "\n原名：" + info.name;
+                    Dictionary<string, long> agents;
+                    string top = report.ProjectAgents.TryGetValue(key, out agents) ? String.Join(" · ", agents
+                        .OrderByDescending(kv => kv.Value).ThenBy(kv => kv.Key, StringComparer.Ordinal).Take(2)
+                        .Select(kv => NameOf(kv.Key) + " " + Count(kv.Value))) : "";
+                    row.ToolTip = tip + "\n" + typeText + (top.Length > 0 ? "\n" + top : "");
+                }
+                else row.ToolTip = tip + (group == 0 ? " · 点击查看模型" : "");
+                TextAt(row, title, group == 0 ? 30 : group == 3 ? 28 : 4, 6, group == 0 ? 130 : group == 3 ? 162 : 186);
                 double start = group == 0 ? 163 : 194;
                 Box(row, start, 13, 268 - start, 6, Track);
-                if (share > 0) Box(row, start, 13, Math.Max(2, share * (268 - start)), 6, Blue);
+                if (share > 0) Box(row, start, 13, Math.Max(2, share * (268 - start)), 6, unknown ? ColorOf("A3AEC2") : Blue);
                 TextAt(row, Count(t.Tokens), 273, 6, 77, 12, Ink, true, TextAlignment.Right);
                 TextAt(row, (100 * share).ToString("0.0") + "%", 353, 6, 58, 12, Muted, false, TextAlignment.Right);
                 TextAt(row, Money(t.Cost), 417, 6, 90, 12, Ink, false, TextAlignment.Right);
-                index++;
             }
-            if (index == 0) TextAt(canvas, "所选时段暂无用量", 180, 510, 204, 13, Muted, false, TextAlignment.Center);
-            TextAt(canvas, prefs.yuan ? FxText() : "✓  已按当前单价估算", 20, 615, 286, 11, Muted);
-            TextAt(canvas, group == 2 ? "会话已匿名 · 早期仅有汇总" : "估值含 Free 模型，仅供参考", 300, 615, 235, 11, Muted, false, TextAlignment.Right);
+            if (rows.Count == 0) TextAt(canvas, "所选时段暂无用量", 180, 510, 204, 13, Muted, false, TextAlignment.Center);
+            TextAt(canvas, prefs.yuan ? FxText() : "✓  已按当前单价估算", 20, 615, 270, 11, Muted);
+            Func<long, string> pct = v => report.Sum.Tokens > 0 ? (100.0 * v / report.Sum.Tokens).ToString("0.0") + "%" : "—";
+            if (projectScope != null)
+                TextAt(canvas, "项目内分布 · 今日仍为全局合计", 295, 615, 240, 11, Muted, false, TextAlignment.Right);
+            else if (group == 3)
+            {
+                var coverage = TextAt(canvas, "已识别 " + report.ProjectCount + " 个 · 已归类 " + pct(report.AssignedTokens),
+                    295, 615, 240, 11, Muted, false, TextAlignment.Right);
+                coverage.ToolTip = "Git 仓库 " + pct(report.GitTokens) + " (" + report.GitProjectCount + "个) · 工作目录 " +
+                    pct(report.DirTokens) + " (" + report.DirProjectCount + "个) · 未归类 " + pct(report.UnassignedTokens);
+            }
+            else TextAt(canvas, group == 2 ? "会话已匿名 · 早期仅有汇总" : "估值含 Free 模型，仅供参考", 295, 615, 240, 11, Muted, false, TextAlignment.Right);
+        }
+        ContextMenu ProjectContextMenu(string key)
+        {
+            var menu = new ContextMenu();
+            menu.Opened += (s, e) => menuOpen = true;
+            menu.Closed += (s, e) => menuOpen = false;
+            bool pinned = IsProjectPinned(key);
+            var pin = new MenuItem { Header = pinned ? "取消置顶" : "置顶到顶部" };
+            pin.Click += (s, e) => { TogglePinProject(key); Render(); };
+            menu.Items.Add(pin);
+            if (pinned)
+            {
+                int index = prefs.pinnedProjects.IndexOf(key);
+                if (index > 0)
+                {
+                    var up = new MenuItem { Header = "上移一位" };
+                    up.Click += (s, e) => { MovePinnedProject(key, -1); Render(); };
+                    menu.Items.Add(up);
+                }
+                if (index >= 0 && index < prefs.pinnedProjects.Count - 1)
+                {
+                    var down = new MenuItem { Header = "下移一位" };
+                    down.Click += (s, e) => { MovePinnedProject(key, 1); Render(); };
+                    menu.Items.Add(down);
+                }
+            }
+            menu.Items.Add(new Separator());
+            var rename = new MenuItem { Header = "自定义名称…" };
+            rename.Click += (s, e) => OpenProjectManager(key);
+            menu.Items.Add(rename);
+            if (prefs.projectAliases.ContainsKey(key))
+            {
+                var restore = new MenuItem { Header = "恢复原名" };
+                restore.Click += (s, e) => { SetProjectAlias(key, ""); Render(); };
+                menu.Items.Add(restore);
+            }
+            return menu;
         }
         StackPanel Scroll(double x, double y, double w, double h)
         {

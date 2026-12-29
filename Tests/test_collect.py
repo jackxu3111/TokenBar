@@ -1,4 +1,10 @@
 import collect as c
+import os
+import projects as p
+import shutil
+import subprocess
+import sys
+from contextlib import closing
 import json
 import sqlite3
 import tempfile
@@ -56,9 +62,9 @@ class UsageTest(unittest.TestCase):
                         c.main()
                     rows = json.loads(out.getvalue())['rows']
                     self.assertEqual(len(rows),1)
-                    self.assertEqual(rows[0][4:],[1,12,7,8,1])
+                    self.assertEqual(rows[0][4:9],[1,12,7,8,1])
                 c.CC.touch()
-                with patch.object(c,'history',return_value=(rows,{'opencode':1700000000},{},[])):
+                with patch.object(c,'history',return_value=([r[:9] for r in rows],{'opencode':1700000000},{},[])):
                     with redirect_stdout(StringIO()) as out:
                         c.main()
                     self.assertEqual(json.loads(out.getvalue())['rows'],rows)
@@ -158,3 +164,606 @@ class UsageTest(unittest.TestCase):
         for when,expected in [('2026-07-02T07:30:00Z','2026-07-02'),('2026-12-02T07:30:00Z','2026-12-01')]:
             rows[0][0] = c.stamp(when)
             self.assertEqual(c.group_days(rows[:1],c.ZoneInfo('America/Los_Angeles'))[0][0],expected)
+
+
+class ProjectTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name) / 'sensitive-user'
+        self.home.mkdir()
+        self.cache = self.home / 'cache'
+        self.oc = self.home / 'opencode.db'
+        self.cc = self.home / 'cc.db'
+        self.ledger = self.cache / 'usage.sqlite'
+        context = patch.multiple(c, HOME=self.home, ROOT=self.cache, OC=self.oc, CC=self.cc, warnings=set())
+        context.start()
+        self.addCleanup(context.stop)
+        env = patch.dict(os.environ, HOME=str(self.home), APPDATA=str(self.home), LOCALAPPDATA=str(self.home))
+        env.start()
+        self.addCleanup(env.stop)
+        self.work = self.home / 'private-parent'
+        self.work.mkdir()
+
+    def write(self, path, value):
+        path = self.home / path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(value, encoding='utf-8')
+        return path
+
+    def execute(self, path, sql, args=()):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(path)) as db, db:
+            return db.execute(sql, args).fetchall()
+
+    def query(self, sql):
+        return self.execute(self.ledger, sql)
+
+    def run_collect(self, labels=True, zone='UTC'):
+        c.warnings.clear()
+        with redirect_stdout(StringIO()) as out:
+            c.main(c.ZoneInfo(zone), labels)
+        snap = json.loads(out.getvalue())
+        self.assertNotIn('项目归属暂不可用', snap['warnings'])
+        self.assertNotIn('项目元数据不可用', snap['warnings'])
+        for row in snap['rows']:
+            self.assertEqual(len(row), 12)
+            self.assertIsInstance(row[10], bool)
+            if row[11]:
+                self.assertRegex(row[11], '^[a-f0-9]{16}$')
+                self.assertIn(row[11], snap['projects'])
+        return snap
+
+    def metadata(self, labels=True, warnings=None):
+        self.cache.mkdir(exist_ok=True)
+        with closing(sqlite3.connect(self.ledger)) as db, db:
+            m = p.Metadata(db, self.home, self.oc, labels, set() if warnings is None else warnings)
+            m.save(db, 1)
+            return m
+
+    def test_read_db_retries_closed_wal(self):
+        path = self.home/'closed.db'
+        self.assertEqual(self.execute(path, 'pragma journal_mode=wal'), [('wal',)])
+        self.execute(path, 'create table projects as select 42 as id')
+        self.assertEqual(self.execute(path, 'pragma wal_checkpoint(truncate)'), [(0,0,0)])
+        # macOS may retain empty sidecars after the last connection closes.
+        wal = Path(str(path) + '-wal')
+        wal.unlink(missing_ok=True)
+        Path(str(path)+'-shm').unlink(missing_ok=True)
+        uri = path.as_uri() + '?mode=ro'
+        connect = sqlite3.connect
+
+        def open_db(url, **options):
+            if url == uri:
+                raise sqlite3.OperationalError('unable to open database file')
+            return connect(url, **options)
+
+        for empty in (False, True):
+            with self.subTest(empty_wal=empty), patch.object(p.sqlite3, 'connect', side_effect=open_db) as calls:
+                if empty:
+                    wal.touch()
+                self.assertEqual(p.read_db(path, lambda db: 'select id from projects'), [(42,)])
+                self.assertEqual([call.args[0] for call in calls.call_args_list], [uri, uri+'&immutable=1'])
+
+    def test_read_db_never_ignores_nonempty_wal(self):
+        path = self.home/'active.db'
+        Path(str(path)+'-wal').write_bytes(b'pending')
+        failure = sqlite3.OperationalError('unable to open database file')
+        with patch.object(p.sqlite3, 'connect', side_effect=failure) as calls:
+            with self.assertRaises(sqlite3.OperationalError) as caught:
+                p.read_db(path, 'select 1')
+        self.assertIs(caught.exception, failure)
+        self.assertEqual(calls.call_count, 1)
+        self.assertEqual(calls.call_args.args[0], path.as_uri()+'?mode=ro')
+
+    def test_read_db_propagates_retry_failure(self):
+        errors = [sqlite3.OperationalError('unable to open database file'),
+                  sqlite3.OperationalError('retry failed')]
+        with patch.object(p.sqlite3, 'connect', side_effect=errors) as calls:
+            with self.assertRaises(sqlite3.OperationalError) as caught:
+                p.read_db(self.home/'closed.db', 'select 1')
+        self.assertIs(caught.exception, errors[1])
+        self.assertEqual(calls.call_count, 2)
+
+    def test_agy_legacy_columns(self):
+        for idx, relation in enumerate(('parent_conversation_id', 'spawner_conversation_id', '')):
+            path = self.home/f'.gemini/antigravity{idx}/conversation_summaries.db'
+            self.execute(path, 'create table conversation_summaries(conversation_id,workspace_uris'
+                         + (',' + relation if relation else '') + ')')
+            self.execute(path, 'insert into conversation_summaries(conversation_id,workspace_uris) values(?,?)',
+                         (f'parent{idx}',json.dumps([(self.work/'one').as_uri()])))
+            if relation:
+                self.execute(path, f"insert into conversation_summaries values(?,'[]',?)",
+                             (f'child{idx}',f'parent{idx}'))
+        warnings = set()
+        m = self.metadata(warnings=warnings)
+        self.assertFalse(warnings)
+        for sid in ('parent0','parent1','parent2','child0','child1'):
+            self.assertEqual(m.names[m.lookup('agy',c.digest(sid))], 'one')
+
+    def test_dangling_worktree_copilot(self):
+        repo = self.work/'moved'
+        self.write(self.work/'.git/config', '[remote "origin"]\nurl=https://github.com/outer/repo')
+        self.write(repo/'.git', 'gitdir: ../missing/.git/worktrees/moved')
+        self.write('.copilot/session-state/cop/workspace.yaml', f'git_root: {repo}')
+        warnings = set()
+        m = self.metadata(warnings=warnings)
+        self.assertFalse(warnings)
+        pid = m.lookup('copilot',c.digest('cop'))
+        self.assertEqual(m.kinds[pid], 'dir')
+        self.assertEqual(m.names[pid], 'moved')
+        self.assertEqual(p.identity(str(repo),'git@github.com:owner/repo.git')[0], 'remote:github.com/owner/repo')
+        self.write(repo/'.git','gitdir: ../linked')
+        self.write(self.work/'linked/commondir','../missing/.git')
+        self.assertTrue(p.identity(str(repo))[0].startswith('dir:'))
+        self.write(repo/'.git',r'gitdir: \\host\share')
+        with patch.object(p,'git_origin',side_effect=AssertionError):
+            self.assertTrue(p.identity(str(repo))[0].startswith('dir:'))
+            with self.assertRaises(ValueError):
+                p.identity(r'\\host\share')
+
+    def test_timeout_stops_scan_and_retries_same_file(self):
+        first = self.chat('a',[('1',self.work/'first')])
+        self.chat('b',[('2',self.work/'second')])
+        for labels in (True, False):
+            warnings = set()
+            with patch.object(p.Metadata,'contribution',side_effect=TimeoutError) as read:
+                m = self.metadata(labels, warnings)
+            self.assertEqual(read.call_count,1)
+            self.assertEqual(m.cursor,p.pid_for(m.secret,str(first)))
+            self.assertEqual(self.query("select value from project_kv where key='label_cursor'"),[(m.cursor,)])
+            self.assertEqual(warnings,{'项目元数据稍后重试'} if labels else set())
+            self.assertFalse(self.query('select * from meta_scanned'))
+        self.assertTrue(self.metadata().lookup('claude',c.digest('a')))
+
+    def test_chat_and_codex_large_line_filter(self):
+        a, b = str(self.work/'one'), str(self.work/'two')
+        def compact(**args):
+            return json.dumps(args,separators=(',',':'))
+        large = 'x' * 1000000
+        path = self.write('.claude/projects/demo/chat.jsonl', '\n'.join([
+            compact(sessionId='s',cwd=a),
+            compact(sessionId='s',cwd=a,content=large),
+            compact(sessionId='s',cwd=a,content=large,message=dict(id='m1',usage={})),
+            compact(sessionId='other',cwd=a),
+            json.dumps(dict(sessionId='s',cwd=b,message=dict(id='m2',usage={}))),
+            compact(sessionId='s',cwd=a,extra={'cwd':b}),
+        ]))
+        with patch.object(p.json,'loads',wraps=json.loads) as decode:
+            list(p.chat_log(path,float('inf')))
+            self.assertLess(decode.call_count,6)
+        log = self.write('.codex/sessions/session.jsonl','\n'.join([
+            compact(type='response_item',payload=large+'session_meta'),
+            compact(type='session_meta',payload=dict(id='thread',cwd=a)),
+            compact(type='turn_context',payload=dict(cwd=b))]))
+        with patch.object(p.json,'loads',wraps=json.loads) as decode:
+            self.assertEqual(len(list(p.codex_log(log,float('inf')))),2)
+            self.assertEqual(decode.call_count,2)
+        m = self.metadata()
+        self.assertFalse(m.lookup('claude',c.digest('s')))
+        self.assertTrue(m.lookup('claude',c.digest('other')))
+        for mid,name in [('m1','one'),('m2','two')]:
+            pid = m.lookup('claude',c.digest('s'),c.digest('claude:s:'+mid))
+            self.assertEqual(m.names[pid],name)
+
+    def test_hot_skip_and_private_label_priority(self):
+        self.write('.copilot/session-state/cop/workspace.yaml', f'cwd: {self.work / "small"}')
+        chat = self.chat('a',[('m',self.work/'large')])
+        initial = self.metadata()
+        warnings = set()
+        with patch.object(p.Metadata,'contribution',side_effect=AssertionError):
+            self.metadata(warnings=warnings)
+        self.assertFalse(warnings)
+        self.execute(self.ledger,"update project_kv set value=? where key='label_cursor'",
+                     (p.pid_for(initial.secret,str(chat)),))
+        with patch.object(p,'chat_log',side_effect=TimeoutError):
+            private = self.metadata(False,warnings)
+        self.assertEqual(private.names[private.lookup('copilot',c.digest('cop'))],'small')
+        self.assertFalse(warnings)
+        self.assertFalse(self.query('select * from project_labels'))
+
+    def test_private_name_recovery_preserves_cached_messages(self):
+        a, b = self.work/'one', self.work/'two'
+        self.chat('s',[('m1',a),('m2',b),('m3',a)])
+        original = self.metadata()
+        evidence = self.query('select * from meta_scanned')
+        warnings = set()
+        reader = p.chat_log
+        def limited_reader(path, deadline):
+            for n, record in enumerate(reader(path,deadline)):
+                if n >= 2:
+                    self.fail('short name scan read past the last missing PID')
+                yield record
+        with patch.object(p,'chat_log',limited_reader):
+            private = self.metadata(False,warnings)
+        self.assertEqual(private.names,original.names)
+        self.assertFalse(warnings)
+        self.assertEqual(self.query('select * from meta_scanned'),evidence)
+        self.assertEqual(private.messages,original.messages)
+        self.assertTrue(private.lookup('claude',c.digest('s'),c.digest('claude:s:m3')))
+        self.assertFalse(self.query('select * from project_labels'))
+        self.chat('s',[('m1',a),('m2',b),('m3',a),('m4',b)])
+        changed = self.metadata(False,warnings)
+        self.assertTrue(changed.lookup('claude',c.digest('s'),c.digest('claude:s:m4')))
+        self.assertFalse(self.query('select * from project_labels'))
+
+    def chat(self, sid, pairs, app='.claude'):
+        lines = [dict(type='assistant', timestamp=1700000000+n, sessionId=sid, cwd=str(cwd),
+                      message=dict(id=mid, model='demo', usage=dict(input_tokens=n+1)),
+                      content='private-conversation') for n,(mid,cwd) in enumerate(pairs)]
+        return self.write(app + '/projects/demo/' + sid + '.jsonl', '\n'.join(map(json.dumps,lines)))
+
+    def test_cross_agent_git_and_privacy(self):
+        repo = self.work / 'Repo'
+        url = 'https://user:private-credential@github.com/Owner/Repo.git?secret#frag'
+        self.write(repo/'.git/config', '[remote "origin"]\nurl = ' + url)
+        (repo/'sub').mkdir()
+        self.write(self.work/'clone/.git/config', '[remote "origin"]\nurl=git@GitHub.com:owner/repo.git')
+        self.write(self.work/'wt/.git', 'gitdir: ../Repo/.git/worktrees/wt')
+        self.write(repo/'.git/worktrees/wt/commondir', '../..')
+        self.chat('a', [('a', repo/'sub'), ('b', self.work/'wt')])
+        self.chat('b', [('c', self.work/'clone')], '.codebuddy')
+        self.chat('c', [('d', self.work/'wt')], '.workbuddy-ai')
+        result = self.run_collect()
+        self.assertEqual(len(result['projects']), 1)
+        pid = next(iter(result['projects']))
+        self.assertEqual({r[11] for r in result['rows']}, {pid})
+        self.assertEqual(result['projects'][pid]['kind'], 'git')
+        self.assertEqual(self.run_collect()['projects'], result['projects'])
+        self.assertTrue(self.query('select * from project_labels'))
+        for _ in range(2):
+            snap = self.run_collect(False)
+            self.assertTrue(snap['projects'][pid]['name'])
+            self.assertEqual(self.query('select * from project_labels'), [])
+        self.assertEqual(self.query('select labels_enabled from project_meta_state'), [(0,)])
+        snap = self.run_collect()
+        self.assertTrue(self.query('select * from project_labels'))
+        with closing(sqlite3.connect(self.ledger)) as db:
+            data = self.ledger.read_bytes() + str(list(db.iterdump())).encode() + json.dumps(snap).encode()
+        for needle in (str(self.home),'sensitive-user','private-parent','private-credential','private-conversation','github.com',url):
+            self.assertNotIn(needle.encode(), data)
+
+    def test_remote_paths_and_private_names(self):
+        self.assertEqual(p.normalize_path('file:///C:/My%20App/x',self.home), 'C:/My App/x')
+        self.assertEqual(p.normalize_path(r'\\?\C:\My App\x',self.home), 'C:/My App/x')
+        self.assertEqual(p.normalize_path('/opt/a:b', self.home), '/opt/a:b')
+        with patch.object(Path, 'stat', side_effect=AssertionError), patch.object(Path,'open',side_effect=AssertionError):
+            for path in (r'\\host\dir', 'file://host/share', r'\\?\UNC\host\root', 'file:////host/share',
+                         'file:///%5Chost/share', 'C:\\', '/', '/tmp/test', '/private/tmp/tmp',
+                         '/private/var/folders/demo','C:/Users/me/AppData/Local/Temp/x', str(self.home),
+                         str(self.home / '.codex/.tmp/x'), '/Users/a/orca/chat-scratch/b'):
+                self.assertFalse(p.normalize_path(path,self.home), path)
+        self.assertEqual(p.remote_id('ssh://a:b@Host:2244/Sub/Team/Case.git?token=123'), 'host:2244/Sub/Team/Case')
+        self.assertNotEqual(p.remote_id('git@host:Case.git'),p.remote_id('git@host:case.git'))
+        for name in ('sensitive-user','user:pass','C:\\x','other/name','ghp_foo','sk-foo','..'):
+            self.assertFalse(p.clean_name(name, self.home))
+        self.assertEqual(p.clean_name('A\u202eB\x00',self.home),'AB')
+        self.assertEqual(len(p.clean_name('中'*100,self.home)),64)
+        m = self.metadata()
+        keys = ['0000aaaa11223344','0000aabb11223344','1111aabb11223344']
+        self.assertEqual([v['code'] for v in m.display([[None]*11+[k] for k in keys]).values()],
+                         ['0000aaaa','0000aabb','1111'])
+
+    def test_ambiguous_origin_and_deleted_worktrees(self):
+        repo = self.work / 'app'
+        for extra in ('[includeIf "gitdir:path"]\npath=other','url=git@github.com:other/app.git',
+                      '[url "x"]\ninsteadOf=https://'):
+            self.write(repo/'.git/config','[remote "origin"]\nurl=git@github.com:owner/app.git\n'+extra)
+            self.assertTrue(p.identity(str(repo))[0].startswith('common:'))
+        state = self.home / '.codex/state_5.sqlite'
+        self.execute(state,'create table threads(id,cwd,git_origin_url)')
+        for sid in ['aaaa','bbbb']:
+            self.execute(state,'insert into threads values(?,?,null)',(sid,str(self.home/'.codex/worktrees'/sid/'same')))
+        self.write('.codex/archived_sessions/x.jsonl',json.dumps(
+            dict(type='session_meta',payload=dict(id='old',cwd=str(repo)))))
+        m = self.metadata()
+        pids = {m.lookup('codex',c.digest(s)) for s in ('aaaa','bbbb','old')}
+        self.assertNotIn('',pids)
+        self.assertEqual(len(pids),3)
+
+    def test_message_identity_and_conflict(self):
+        a, b = self.work/'a', self.work/'b'
+        self.chat('multi',[('first',a),('second',b),('conflict',a),('conflict',b)])
+        snap = self.run_collect()
+        names = {snap['projects'][r[11]]['name'] if r[11] else '':r[5] for r in snap['rows']}
+        self.assertEqual(names,{'a':1,'b':2,'':4})
+        self.assertFalse(self.metadata().lookup('claude',c.digest('multi')))
+
+    def test_opencode_copilot_grok_gemini(self):
+        a, b = self.work/'a', self.work/'b'
+        self.execute(self.oc,'create table session_v2(id,project_id,directory)')
+        self.execute(self.oc,'create table project(id,worktree,vcs)')
+        self.execute(self.oc,"insert into project values('global',?,'git')",(str(b),))
+        for sid, path in [('one',str(a)),('two',str(b)),('empty','')]:
+            self.execute(self.oc,"insert into session_v2 values(?,'global',?)",(sid,path))
+        self.write('.copilot/session-state/cop/workspace.yaml', f'git_root: "{a}"\ncwd: {b}')
+        self.write('.grok/sessions/dir/gr/summary.json',json.dumps(dict(git_root_dir=str(a),git_remotes=['a','b'])))
+        self.write('.grok/sessions/dir/two/prompt_context.json',json.dumps(dict(working_directory=str(a))))
+        self.write('.gemini/tmp/slug/.project_root',str(a))
+        self.write('.gemini/tmp/slug/chats/session-demo.jsonl','{"sessionId":"gem"}')
+        m = self.metadata()
+        pid = m.lookup('opencode',c.digest('one'))
+        self.assertTrue(pid)
+        self.assertNotEqual(pid,m.lookup('opencode',c.digest('two')))
+        self.assertFalse(m.lookup('opencode',c.digest('empty')))
+        for app,sid in [('copilot','cop'),('grokbuild','gr'),('grokbuild','two'),('gemini','session-demo'),('gemini','gem')]:
+            self.assertEqual(m.lookup(app,c.digest(sid)),pid)
+
+    def test_agy_union_parent_and_wal(self):
+        a,b = (self.work/'a').as_uri(),(self.work/'b').as_uri()
+        for idx in range(2):
+            path = self.home/f'.gemini/antigravity{idx}/conversation_summaries.db'
+            self.execute(path,'create table conversation_summaries(conversation_id,workspace_uris,parent_conversation_id,spawner_conversation_id)')
+            for sid,ws,parent,spawner in [('a',[a,self.home.as_uri()],'',''),('b',[b],'',''),
+                      ('dup',[[a],[b]][idx],'',''),('multi',[a,b],'',''),('child',[],'a','a'),
+                      ('conflict',[],'a','b'),('loop',[],'loop','loop')]:
+                self.execute(path,'insert into conversation_summaries values(?,?,?,?)',(sid,json.dumps(ws),parent,spawner))
+        m = self.metadata()
+        value = m.lookup('agy',c.digest('a'))
+        self.assertTrue(value)
+        self.assertEqual(value, m.lookup('agy',c.digest('child')))
+        for sid in ('dup','multi','conflict','loop'):
+            self.assertFalse(m.lookup('agy',c.digest(sid)))
+        with closing(sqlite3.connect(path)) as writer:
+            writer.execute('pragma journal_mode=wal')
+            writer.execute('pragma wal_autocheckpoint=0')
+            writer.execute("insert into conversation_summaries values('wal','[]','','')")
+            writer.commit()
+            self.metadata()
+            old = path.stat().st_mtime_ns
+            writer.execute("update conversation_summaries set workspace_uris=? where conversation_id='wal'",(json.dumps([a]),))
+            writer.commit()
+            self.assertEqual(old, path.stat().st_mtime_ns)
+            self.assertEqual(self.metadata().lookup('agy',c.digest('wal')),value)
+
+
+    def seed_cc(self):
+        columns = """app_type,provider_id,model,request_model,pricing_model,input_token_semantics,
+                     input_tokens,output_tokens,cache_read_tokens,cache_creation_tokens"""
+        self.execute(self.cc,'create table proxy_request_logs(request_id,session_id,created_at,'+columns+')')
+        self.execute(self.cc,'create table usage_daily_rollups(date,request_count,'+columns+')')
+        self.execute(self.cc,'create table model_pricing(model,name,i,o,r,w)')
+        self.state = self.home/'.codex/state_5.sqlite'
+        self.execute(self.state,'create table threads(id,cwd,git_origin_url)')
+        self.t = c.stamp('2026-11-01T07:15:00Z')
+        self.day = '2026-11-01'
+        for sid in ('s1','s2'):
+            self.execute(self.state,'insert into threads values(?,?,null)',(sid,str(self.work/sid)))
+
+    def request(self, key, sid, i=7, app='codex', model='m', offset=0, r=0):
+        self.execute(self.cc,"insert into proxy_request_logs values(?,?,?,?,'provider',?,null,'',1,?,0,?,0)",
+                     (key,sid,self.t+offset,app,model,i,r))
+
+    def compress(self, key, day=None):
+        day = day or self.day
+        a,m,i,r = self.execute(self.cc,"select app_type,model,input_tokens,cache_read_tokens from proxy_request_logs where request_id=?",(key,))[0]
+        self.execute(self.cc,'delete from proxy_request_logs where request_id=?',(key,))
+        where = 'where date=? and app_type=? and model=?'
+        if self.execute(self.cc,'select 1 from usage_daily_rollups '+where,(day,a,m)):
+            self.execute(self.cc,'update usage_daily_rollups set request_count=request_count+1,input_tokens=input_tokens+?,cache_read_tokens=cache_read_tokens+? '+where,(i,r,day,a,m))
+        else:
+            self.execute(self.cc,"insert into usage_daily_rollups values(?,1,?,'provider',?,'','',1,?,0,?,0)",(day,a,m,i,r))
+
+    def test_cc_batch_dst_and_old_version(self):
+        self.seed_cc()
+        self.request('1','s1',9,r=2)
+        self.request('2','s2',0,offset=3600)
+        self.request('3','s1',8,offset=7200)
+        snap = self.run_collect()
+        self.assertEqual(sum(r[4] for r in snap['rows']),3)
+        self.assertEqual(sum(r[5] for r in snap['rows']),15)
+        self.compress('1')
+        first = self.run_collect(zone='Pacific/Honolulu')
+        self.assertEqual(len(first['rows']),3)
+        self.assertEqual({r[0] for r in first['rows'] if not r[3]}, {self.day})
+        self.assertEqual({r[0] for r in first['rows'] if r[3]}, {'2026-10-31'})
+        self.compress('2')
+        self.compress('3')
+        end = self.run_collect()
+        self.assertEqual(len(end['rows']),2)
+        self.assertTrue(all(r[3]=='' and r[11] for r in end['rows']))
+        self.assertEqual(sorted(r[4:9] for r in end['rows']),[[1,0,0,0,0],[2,15,0,2,0]])
+        self.assertEqual(self.run_collect()['rows'],end['rows'])
+        self.assertEqual(self.query('select count(*) from cc_req_evidence'),[(0,)])
+        self.query("update baseline set data=data||' ' where id=1")
+        restored = self.run_collect()
+        self.assertEqual(self.query('select gen from project_meta_state'),[(2,)])
+        self.assertEqual(len(restored['rows']),1)
+        self.assertEqual(restored['rows'][0][11],'')
+        self.assertEqual(restored['rows'][0][4:9],[3,15,0,2,0])
+
+    def test_unresolved_across_lock_and_gc(self):
+        self.seed_cc()
+        self.request('a','s1')
+        self.request('b','missing')
+        self.request('live','s2',offset=3600)
+        now = 2000000000
+        with closing(sqlite3.connect(self.state)) as lock, patch.object(c.time,'time',return_value=now):
+            lock.execute('begin exclusive')
+            self.assertFalse(self.run_collect()['projects'])
+            self.compress('a')
+            self.compress('b')
+            self.assertFalse(self.run_collect()['projects'])
+            self.assertEqual(self.query('select count(*) from cc_req_evidence where matched_date is not null'),[(2,)])
+            lock.rollback()
+            for _ in range(3):
+                snap = self.run_collect()
+                self.assertEqual(sum(r[4] for r in snap['rows'] if r[11]),2)
+                self.assertEqual(self.query('select sum(cnt) from cc_confirmed_shards'),[(1,)])
+        with patch.object(c.time,'time',return_value=now+90*p.DAY-1):
+            self.run_collect()
+            self.assertEqual(self.query('select count(*) from cc_req_evidence'),[(2,)])
+        with patch.object(c.time,'time',return_value=now+90*p.DAY):
+            self.run_collect()
+            self.assertEqual(self.query('select first_gone_at from cc_req_evidence'),[(None,)])
+
+    def test_cc_reject_mismatch_and_reappearance(self):
+        self.seed_cc()
+        self.request('r','s1')
+        self.request('t','s2',offset=60)
+        self.run_collect()
+        self.compress('r')
+        self.assertTrue(self.run_collect()['projects'])
+        self.request('r','s1')
+        reappeared = self.run_collect()
+        self.assertFalse(next(r for r in reappeared['rows'] if not r[3])[11])
+        self.execute(self.cc,"delete from proxy_request_logs where request_id='r'")
+        self.assertIn('CC Switch 快照回退', self.run_collect()['warnings'])
+        self.assertEqual(self.query('select count(*) from cc_req_evidence'),[(2,)])
+        self.compress('t')
+        self.execute(self.cc,'update usage_daily_rollups set request_count=3,input_tokens=999')
+        self.assertFalse(self.run_collect()['projects'])
+        self.assertEqual(self.query('select frozen from cc_prev_rollups'),[(1,)])
+
+    def test_cc_message_and_tail_same_day(self):
+        self.seed_cc()
+        self.chat('multi',[('a',self.work/'a'),('b',self.work/'b')])
+        self.t = 1700000000
+        self.request('session:a','multi',1,'claude','demo')
+        result = self.run_collect()
+        self.assertEqual({result['projects'][r[11]]['name']:r[5] for r in result['rows']},{'a':1,'b':2})
+        self.request('session:b','multi',2,'claude','demo',1)
+        result = self.run_collect()
+        self.assertEqual({result['projects'][r[11]]['name']:r[5] for r in result['rows']},{'a':1,'b':2})
+        self.assertEqual(self.query('select count(*) from tail'),[(0,)])
+
+    def test_muse_archive_price_layers(self):
+        self.seed_cc()
+        self.execute(self.oc,'create table session_v2(id,project_id,directory)')
+        self.execute(self.oc,'create table project(id,worktree,vcs)')
+        self.execute(self.oc,'create table session_message(session_id,id,time_created,data,type)')
+        for sid,volume in [('s1',200000),('s2',200001)]:
+            self.request(sid,sid,volume,'opencode','muse-ember')
+            self.execute(self.oc,"insert into session_v2 values(?,'global',?)",(sid,str(self.work/sid)))
+            payload = dict(model=dict(id='muse-ember'),tokens=dict(input=volume,output=0))
+            self.execute(self.oc,"insert into session_message values(?,?,?,?,'assistant')",(sid,sid,self.t*1000,json.dumps(payload)))
+        self.run_collect()
+        self.compress('s1')
+        self.compress('s2')
+        rows = self.run_collect()['rows']
+        self.assertEqual(sorted((r[5],r[10]) for r in rows),[(200000,False),(200001,True)])
+        self.assertTrue(all(r[11] and not r[3] for r in rows))
+        self.assertEqual(p.split(rows[0][:11], {'a'*16:(1,11,0,0,0)})[0][11],'')
+        self.oc.unlink()
+        fallback = self.run_collect()['rows']
+        self.assertEqual(sum(r[5] for r in fallback),400001)
+        self.assertTrue(all(not r[10] and not r[11] for r in fallback))
+
+    def test_backup_labels_and_old_schema(self):
+        import import_gcp
+        root = self.home/'Claude-Backup/按项目分类'
+        msg = dict(id='m',model='demo',usage=dict(input_tokens=3))
+        raw = json.dumps(dict(timestamp=1700000000,sessionId='sid',type='assistant',message=msg))
+        self.write(root/'test.jsonl',raw)
+        index = '类别,原始路径,归档相对路径,归档SHA-256,项目\n主会话,/projects/-home-dev-projects-a/x,test.jsonl,'+c.hashlib.sha256(raw.encode()).hexdigest()+','
+        self.write(root/'会话来源索引.csv',index+'one')
+        self.run_collect()
+        previous = self.query('select signature,data from gcp_cache')
+        key = c.digest('claude:sid:m')
+        with closing(sqlite3.connect(self.ledger)) as db,redirect_stdout(StringIO()):
+            import_gcp.merge(db,{'events':{key:json.loads(previous[0][1])[key]+['claude']}})
+        for name in ('one','two'):
+            self.write(root/'会话来源索引.csv',index+name)
+            snap = self.run_collect()
+            self.assertEqual(len(snap['rows']),1)
+            row = snap['rows'][0]
+            self.assertEqual(row[4:11],[1,3,0,0,0,'gcp',False])
+            self.assertEqual(snap['projects'][row[11]]['name'],name)
+            self.assertEqual(previous,self.query('select signature,data from gcp_cache'))
+        # A newer, different cloud event wins but may not borrow the old backup's label.
+        with closing(sqlite3.connect(self.ledger)) as db,redirect_stdout(StringIO()):
+            import_gcp.merge(db,{'events':{key:[1700000001,c.digest('sid'),'demo',7,0,0,0,'claude']}})
+        updated = self.run_collect()
+        self.assertFalse(updated['projects'])
+        self.assertEqual(updated['rows'][0][5],7)
+        for table,fields in {'baseline':'id data','tail':'id t app model sid i o r w','scanned':'id modified',
+                             'gcp_cache':'id signature data','gcp_remote':'id t sid model i o r w app'}.items():
+            self.assertEqual([r[1] for r in self.query('pragma table_info('+table+')')],fields.split())
+
+    def test_isolated_cli(self):
+        self.chat('sid',[('m', self.work/'演示')])
+        bundle = self.home/'app'
+        bundle.mkdir()
+        for name in ('collect.py','projects.py'):
+            shutil.copy(Path(c.__file__).with_name(name),bundle/name)
+        def run(*args):
+            data = subprocess.check_output([sys.executable,'-IB',str(bundle/'collect.py'),*args],cwd='/tmp')
+            self.assertTrue(data.isascii())
+            snap = json.loads(data)
+            self.assertEqual(snap['rows'][0][4:9],[1,1,0,0,0])
+            return snap
+        self.assertTrue(run('UTC')['projects'])
+        for args in [('--no-project-labels',),('local','--no-project-labels')]:
+            self.assertTrue(run(*args)['projects'])
+            db = self.home/'Library/Application Support/TokenBar/usage.sqlite'
+            self.assertFalse(self.execute(db,'select * from project_labels'))
+        original = (bundle/'projects.py').read_text(encoding='utf-8')
+        (bundle/'projects.py').unlink()
+        for value in (None,'raise ValueError()',original+'\ndef annotate(*args): raise ValueError()'):
+            if value:
+                self.write(bundle/'projects.py',value)
+            snap = run('UTC')
+            self.assertEqual(snap['projects'],{})
+            self.assertEqual(snap['rows'][0][9:],['local',False,''])
+            self.assertTrue(snap['warnings'])
+
+    def test_cut_regression_and_missing_cc(self):
+        self.seed_cc()
+        self.request('1','s1')
+        self.request('2','s2',offset=90)
+        start = self.run_collect()
+        facts = self.query('select * from cc_req_evidence')
+        self.execute(self.cc,'update proxy_request_logs set created_at=created_at-3600')
+        self.assertEqual(self.run_collect()['rows'],start['rows'])
+        self.cc.unlink()
+        self.assertEqual(self.run_collect()['rows'],start['rows'])
+        self.assertEqual(self.query('select * from cc_req_evidence'),facts)
+
+    def test_one_token_mismatch_freezes_only_original_key(self):
+        self.seed_cc()
+        self.request('1','s1')
+        self.request('2','s2')
+        self.execute(self.cc,"update proxy_request_logs set provider_id='second' where request_id='2'")
+        self.run_collect()
+        self.compress('1')
+        self.execute(self.cc,'update usage_daily_rollups set input_tokens=input_tokens+1')
+        self.execute(self.cc,"delete from proxy_request_logs where request_id='2'")
+        self.execute(self.cc,"insert into usage_daily_rollups values(?,1,'codex','second','m','','',1,7,0,0,0)",(self.day,))
+        snap = self.run_collect()
+        self.assertEqual(sorted((bool(r[11]),r[5]) for r in snap['rows']),[(False,8),(True,7)])
+        self.assertEqual(self.query('select sum(frozen) from cc_prev_rollups'),[(1,)])
+        self.execute(self.cc,"update usage_daily_rollups set input_tokens=3 where provider_id='second'")
+        self.assertFalse(self.run_collect()['projects'])
+
+    def test_local_common_dir_and_invalid_pointer(self):
+        common = self.work/'repo/.git'
+        common.mkdir(parents=True)
+        self.write(self.work/'linked/.git','gitdir: ../repo/.git/worktrees/linked')
+        self.write(common/'worktrees/linked/commondir','../..')
+        self.assertEqual(p.identity(str(self.work/'repo'))[0],p.identity(str(self.work/'linked'))[0])
+        with patch.object(p, 'local_file',side_effect=AssertionError):
+            with self.assertRaises(ValueError):
+                p.git_pointer(common, r'\\host\share')
+        self.write(self.work/'separate/.git','gitdir: ../repo/.git/worktrees/separate')
+        (common/'worktrees/separate').mkdir()
+        self.assertNotEqual(p.identity(str(self.work/'repo'))[0],p.identity(str(self.work/'separate'))[0])
+
+    def test_old_cc_and_metadata_failure_independence(self):
+        self.seed_cc()
+        self.request('r','s1')
+        self.execute(self.cc,'alter table proxy_request_logs rename column provider_id to legacy_provider')
+        self.write('.gemini/antigravity/conversation_summaries.db','invalid database')
+        result = self.run_collect()
+        self.assertEqual(result['rows'][0][4:9],[1,7,0,0,0])
+        self.assertTrue(result['rows'][0][11])
+        self.assertIn('项目元数据 agy',result['warnings'])
+        self.assertIn('项目归档暂不可用',result['warnings'])
+        self.assertFalse(self.query('select * from cc_req_evidence'))
+
+    def test_match_rejects_non_unique_or_impossible_dates(self):
+        nums = (1,1,2,3,4)
+        changes = [('2026-11-01',nums),('2026-11-02',nums)]
+        t = c.stamp('2026-11-02T01:00:00Z')
+        self.assertIsNone(p.match_dates(changes,[('a',t,nums),('b',t,nums)]))
+        self.assertIsNone(p.match_dates(changes,[('a',t-10*p.DAY,nums),('b',t,nums)]))
+        self.assertIsNone(p.match_dates([('2026-11-01',(-1,0,0,0,0))],[]))

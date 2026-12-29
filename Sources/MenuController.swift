@@ -10,8 +10,22 @@ import Observation
     private var escapeKey: Any?
     private var pending: Task<Void, Never>?
     private var watcher: Task<Void, Never>?
+    private var trackingMenus = Set<ObjectIdentifier>()
+
+    @objc private func menuTrackingChanged(_ notification: Notification) {
+        guard let menu = notification.object as? NSMenu else { return }
+        let id = ObjectIdentifier(menu)
+        if notification.name == NSMenu.didBeginTrackingNotification {
+            trackingMenus.insert(id)
+        } else {
+            trackingMenus.remove(id)
+        }
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        for name in [NSMenu.didBeginTrackingNotification, NSMenu.didEndTrackingNotification] {
+            NotificationCenter.default.addObserver(self, selector: #selector(menuTrackingChanged(_:)), name: name, object: nil)
+        }
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         self.item = item
         guard let button = item.button else { return }
@@ -73,11 +87,19 @@ import Observation
         store.settings = false
         panel.present(at: anchor, on: screen)
         outsideClick = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) { [weak self] _ in
-            MainActor.assumeIsolated { self?.dismiss() }
+            MainActor.assumeIsolated {
+                guard let self, self.trackingMenus.isEmpty else { return }
+                self.dismiss()
+            }
         }
         escapeKey = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard event.keyCode == 53 else { return event }
-            MainActor.assumeIsolated { self?.dismiss() }
+            guard let self, self.trackingMenus.isEmpty else { return event }
+            if self.store.editingProjectID != nil {
+                self.store.editingProjectID = nil
+            } else {
+                self.dismiss()
+            }
             return nil
         }
         watcher = Task { [weak self] in
@@ -89,7 +111,8 @@ import Observation
                 do { try await Task.sleep(for: .milliseconds(80)) } catch { return }
                 guard let self, self.panel.isVisible, let anchor = self.buttonFrame else { return }
                 // Keep editing and sheets open until dismissed explicitly.
-                if self.store.settings || self.store.pricing || self.panel.attachedSheet != nil || NSEvent.pressedMouseButtons != 0 {
+                if self.store.settings || self.store.pricing || !self.trackingMenus.isEmpty ||
+                    self.panel.attachedSheet != nil || NSEvent.pressedMouseButtons != 0 {
                     outsideSince = nil
                     continue
                 }

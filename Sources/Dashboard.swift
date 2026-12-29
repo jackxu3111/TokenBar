@@ -98,10 +98,31 @@ struct Dashboard: View {
                         Text(store.fx.status).monospacedDigit().help("Frankfurter · 以最近参考汇率换算全部历史")
                     } else { Label("已按当前单价估算", systemImage: "checkmark.circle") }
                     Spacer()
-                    Text(store.group == 2 ? "会话已匿名 · 早期仅有汇总" : "估值含 Free 模型，仅供参考")
-                }.font(.caption).foregroundStyle(.secondary)
+                    if store.projectScope != .all {
+                        Text("项目内分布 · 菜单栏今日仍为全局合计")
+                    } else if store.group == 3 {
+                        ProjectCoverage(report: report)
+                    } else {
+                        Text(store.group == 2 ? "会话已匿名 · 早期仅有汇总" : "估值含 Free 模型，仅供参考")
+                    }
+                }.font(.caption).foregroundStyle(.secondary).lineLimit(1).minimumScaleFactor(0.85)
             }
         }
+    }
+}
+
+private struct ProjectCoverage: View {
+    let report: Report
+
+    private func share(_ tokens: Int) -> String {
+        guard report.sum.tokens > 0 else { return "—" }
+        return (Double(tokens) / Double(report.sum.tokens)).formatted(.percent.precision(.fractionLength(1)))
+    }
+
+    var body: some View {
+        Text("已识别 \(report.projectCount) 个 · 已归类 \(share(report.assignedTokens))")
+            .monospacedDigit()
+            .help("Git 仓库 \(share(report.gitTokens)) (\(report.gitProjectCount)个) · 工作目录 \(share(report.dirTokens)) (\(report.dirProjectCount)个) · 未归类 \(share(report.unassignedTokens))")
     }
 }
 

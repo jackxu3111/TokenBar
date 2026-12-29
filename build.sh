@@ -11,7 +11,7 @@ swiftc -sdk "$sdk" -target "$(uname -m)-apple-macos15.0" -swift-version 6 -O -pa
 ditto Icons "$app/Contents/Resources/Icons"
 cp build/TokenBar.icns "$app/Contents/Resources/"
 cp build/TokenBar.iconset/icon_32x32@2x.png "$app/Contents/Resources/TokenBar.png"
-cp collect.py "$app/Contents/Resources/"
+cp collect.py projects.py "$app/Contents/Resources/"
 cat > "$app/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>

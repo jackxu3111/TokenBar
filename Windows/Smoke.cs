@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Windows;
@@ -9,13 +10,81 @@ namespace TokenBar
 {
     sealed partial class Dashboard
     {
+        static bool Near(double a, double b) => Math.Abs(a - b) <= 1e-8 + 1e-12 * Math.Max(1, Math.Abs(b));
+
         int Smoke()
         {
             if (prefs.zone != "UTC" || !prefs.chinese || !prefs.cost || prefs.fx != 7.25) return 8;
+            if (!prefs.projectLabels || group != 3 || projectScope != null) return 11;
+            var legacyPrefs = Json.Deserialize<Preferences>("{\"zone\":\"UTC\",\"chinese\":true}");
+            if (legacyPrefs == null || !legacyPrefs.projectLabels) return 12;
+            if (legacyPrefs.projectAliases == null || legacyPrefs.pinnedProjects == null ||
+                legacyPrefs.projectAliases.Count != 0 || legacyPrefs.pinnedProjects.Count != 0) return 40;
+            var offPrefs = Json.Deserialize<Preferences>("{\"projectLabels\":false}");
+            if (offPrefs.projectLabels) return 13;
             if (custom.ContainsKey("bad") || !custom.ContainsKey("valid") || Count(99999950) != "1亿") return 9;
             prefs.zone = "Asia/Shanghai";
             data = Snapshot.Read("Asia/Shanghai").GetAwaiter().GetResult();
             if (Current().Sum.Tokens != 1500 || Math.Abs(Current().Sum.Cost - .0009) > 1e-8) return 1;
+            string realPid = Snapshot.NormalizeProjectId(data.rows[0].Length > 11 ? data.rows[0][11] : null);
+            if (realPid == "" || data.projects == null || !data.projects.ContainsKey(realPid)) return 14;
+
+            if (Snapshot.NormalizeProjectId("0123456789abcdef") != "0123456789abcdef" ||
+                Snapshot.NormalizeProjectId("0123456789ABCDEf") != "" ||
+                Snapshot.NormalizeProjectId("0123456789abcde") != "" ||
+                Snapshot.NormalizeProjectId(123) != "" || Snapshot.NormalizeProjectId(null) != "") return 15;
+            var labels = new Dictionary<string, ProjectInfo>
+            {
+                { "aaaaaaaaaaaaaaaa", new ProjectInfo { name = "App", kind = "git", code = "aaaa" } },
+                { "bbbbbbbbbbbbbbbb", new ProjectInfo { name = "App", kind = "git", code = "bbbb" } },
+                { "cccccccccccccccc", new ProjectInfo { name = "Solo", kind = "dir", code = "cccc" } },
+                { "dddddddddddddddd", new ProjectInfo { name = "", kind = "dir", code = "dddd" } }
+            };
+            if (Snapshot.ProjectLabel("", labels) != "未归类" ||
+                Snapshot.ProjectLabel("aaaaaaaaaaaaaaaa", labels) != "App · aaaa" ||
+                Snapshot.ProjectLabel("bbbbbbbbbbbbbbbb", labels) != "App · bbbb" ||
+                Snapshot.ProjectLabel("cccccccccccccccc", labels) != "Solo" ||
+                Snapshot.ProjectLabel("dddddddddddddddd", labels) != "项目 · dddd" ||
+                Snapshot.ProjectLabel("eeeeeeeeeeeeeeee", labels) != "项目 · eeee") return 16;
+            if (Snapshot.CleanProjectAlias(null) != "" ||
+                Snapshot.CleanProjectAlias("  \t甲\u0007乙\u202E\u2066丙\u200F\u061C丁  ") != "甲乙丙丁" ||
+                Snapshot.CleanProjectAlias(new string('x', 80)).Length != 64 ||
+                Snapshot.CleanProjectAlias("   ") != "") return 41;
+            var aliasMap = new Dictionary<string, string> { { "aaaaaaaaaaaaaaaa", "Mine" } };
+            if (Snapshot.ProjectLabel("aaaaaaaaaaaaaaaa", labels, aliasMap) != "Mine" ||
+                Snapshot.ProjectLabel("bbbbbbbbbbbbbbbb", labels, aliasMap) != "App") return 42;
+            var clashAliases = new Dictionary<string, string>
+            {
+                { "aaaaaaaaaaaaaaaa", "Same" }, { "bbbbbbbbbbbbbbbb", "Same" }
+            };
+            if (Snapshot.ProjectLabel("aaaaaaaaaaaaaaaa", labels, clashAliases) != "Same · aaaa" ||
+                Snapshot.ProjectLabel("bbbbbbbbbbbbbbbb", labels, clashAliases) != "Same · bbbb") return 43;
+            var extraAliases = new Dictionary<string, string> { { "eeeeeeeeeeeeeeee", "New" } };
+            if (Snapshot.ProjectLabel("eeeeeeeeeeeeeeee", labels, extraAliases) != "New") return 44;
+
+            const string pGit = "0123456789abcdef", pDir = "1111111111111111";
+            Func<long, long[], object[]> pad = (count, values) =>
+            {
+                var row = new List<object> { Today.ToString("yyyy-MM-dd"), "claude", "m-compat", "sess", count };
+                row.AddRange(values.Cast<object>());
+                return row.ToArray();
+            };
+            var r9 = pad(1, new long[] { 100, 50, 10, 5 });
+            var r10 = new object[] { Today.ToString("yyyy-MM-dd"), "claude", "m-compat", "s1", 1, 100, 40, 10, 5, "local" };
+            var r11 = new object[] { Today.ToString("yyyy-MM-dd"), "codex", "m-compat", "s2", 1, 100, 50, 10, 5, "local", false };
+            var r12 = new object[] { Today.ToString("yyyy-MM-dd"), "codex", "m-compat", "s3", 1, 100, 50, 10, 5, "local", false, pGit };
+            var rBad = new object[] { Today.ToString("yyyy-MM-dd"), "claude", "m-compat", "s4", 1, 10, 5, 0, 0, "local", false, "BAD-PID" };
+            var compat = new Snapshot
+            {
+                today = data.today, rows = new[] { r9, r10, r11, r12, rBad },
+                prices = data.prices, aliases = data.aliases, projects = new Dictionary<string, ProjectInfo>
+                { { pGit, new ProjectInfo { name = "GitRepo", kind = "git", code = "0123" } } }
+            };
+            var cr = new Report(compat, Today, 0, null, null, 3, custom, "", null);
+            if (cr.Groups[""].Tokens != 500 || cr.UnassignedTokens != 500 ||
+                cr.AssignedTokens != 165 || cr.Sum.Tokens != 665 ||
+                cr.Groups.Count != 2 || cr.Groups[pGit].Tokens != 165) return 17;
+
             var order = prefs.order.ToList();
             Move(order, new[] { "claude", "agy" }, 1, 0);
             if (order[0] != "agy" || order[1] != "codex") return 2;
@@ -30,30 +99,178 @@ namespace TokenBar
             custom.Clear();
             group = 2;
             data.rows[0][3] = "abc";
-            if (!Current().Groups.ContainsKey("claude · abc")) return 10;
-            group = 0;
-            var rows = new System.Collections.Generic.List<object[]>();
+            if (!Current().Groups.ContainsKey("claude\tabc")) return 10;
+
+            var rows = new List<object[]>();
             int index = 0;
             foreach (string key in prefs.order)
             {
                 for (int d = 0; d < 180; d++)
                 {
                     if ((d + index) % 5 == 0) continue;
+                    string pid = (d + index) % 6 == 0 ? "" : index % 3 == 0 ? pDir : pGit;
                     rows.Add(new object[]{Today.AddDays(-d).ToString("yyyy-MM-dd"),key,"demo-model",
-                        "synthetic-0001",10,(12-index)*(d%9+1)*30000,2500,48000,0,"local"});
+                        "synthetic-0001",10,(12-index)*(d%9+1)*30000,2500,48000,0,"local",false,pid});
                 }
                 index++;
             }
-            rows.Add(new object[] { data.today, "claude", "demo-model", "synthetic-0002", 2, 5000, 700, 8000, 0, "gcp" });
+            rows.Add(new object[] { data.today, "claude", "demo-model", "synthetic-0002", 2, 5000, 700, 8000, 0, "gcp", false, "" });
+            rows.Add(new object[] { data.today, "claude", "demo-model", "badpid", 1, 40, 10, 5, 0, "local", false, "ABCDEF0123456789" });
             data.rows = rows.ToArray();
+            data.projects = new Dictionary<string, ProjectInfo>
+            {
+                { pGit, new ProjectInfo { name = "TokenBar", kind = "git", code = "0123" } },
+                { pDir, new ProjectInfo { name = "Notes", kind = "dir", code = "1111" } }
+            };
             data.detected = prefs.order.Take(8).ToArray();
+            group = 3; projectScope = null; agent = null; days = 7; selected = null; source = "";
             if (Current().GcpTokens != 13700) return 6;
             source = "local";
             if (Current().GcpTokens != 0) return 7;
             source = "";
-            foreach (var name in new[] { "compact", "expanded", "settings", "zone", "prices" })
+
+            long globalToday = Current().Today.Tokens;
+            long globalModelTokens = Current().Models.Values.Sum();
+            var board = Current();
+            if (board.ProjectCount != 2 || board.GitProjectCount != 1 || board.DirProjectCount != 1) return 18;
+            if (board.Groups.Values.Sum(t => t.Tokens) != board.Sum.Tokens) return 19;
+            double groupCost = board.Groups.Values.Sum(t => t.Cost);
+            if (!Near(groupCost, board.Sum.Cost)) return 20;
+            if (board.AssignedTokens + board.UnassignedTokens != board.Sum.Tokens ||
+                board.GitTokens + board.DirTokens != board.AssignedTokens) return 21;
+            var byTokens = board.OrderedGroups(3, false);
+            var byCost = board.OrderedGroups(3, true);
+            if (byTokens.Last().Key != "" || byCost.Last().Key != "") return 22;
+            for (int i = 1; i < byCost.Count - 1; i++) if (byCost[i - 1].Value.Cost + 1e-12 < byCost[i].Value.Cost) return 23;
+            for (int i = 1; i < byTokens.Count - 1; i++) if (byTokens[i - 1].Value.Tokens < byTokens[i].Value.Tokens) return 24;
+
+            if (byTokens[0].Key != pGit || byCost[0].Key != pGit) return 45;
+            prefs.pinnedProjects.Clear();
+            TogglePinProject(pDir);
+            if (prefs.pinnedProjects.Count != 1 || prefs.pinnedProjects[0] != pDir) return 46;
+            TogglePinProject(pGit);
+            if (prefs.pinnedProjects.Count != 2 || prefs.pinnedProjects[0] != pGit || prefs.pinnedProjects[1] != pDir) return 47;
+            MovePinnedProject(pGit, -1);
+            if (prefs.pinnedProjects[0] != pGit) return 48;
+            MovePinnedProject(pDir, 1);
+            if (prefs.pinnedProjects[1] != pDir) return 49;
+            MovePinnedProject(pDir, -1);
+            if (prefs.pinnedProjects[0] != pDir || prefs.pinnedProjects[1] != pGit) return 50;
+            MovePinnedProject(pDir, -1);
+            if (prefs.pinnedProjects[0] != pDir) return 51;
+            MovePinnedProject(pGit, 1);
+            if (prefs.pinnedProjects[1] != pGit) return 52;
+            MovePinnedProject(pGit, 0);
+            if (prefs.pinnedProjects[0] != pDir || prefs.pinnedProjects[1] != pGit) return 53;
+            var pinnedOnly = board.OrderedGroups(3, false, prefs.pinnedProjects);
+            var pinnedOnlyCost = board.OrderedGroups(3, true, prefs.pinnedProjects);
+            if (pinnedOnly[0].Key != pDir || pinnedOnly[1].Key != pGit ||
+                pinnedOnlyCost[0].Key != pDir || pinnedOnlyCost[1].Key != pGit ||
+                pinnedOnly.Last().Key != "" || pinnedOnlyCost.Last().Key != "") return 54;
+            prefs.pinnedProjects.Clear();
+            prefs.pinnedProjects.Add(pDir);
+            var pinnedTokens = board.OrderedGroups(3, false, prefs.pinnedProjects);
+            var pinnedCost = board.OrderedGroups(3, true, prefs.pinnedProjects);
+            if (pinnedTokens[0].Key != pDir || pinnedCost[0].Key != pDir) return 55;
+            prefs.pinnedProjects.Add("ffffffffffffffff");
+            var ghosted = board.OrderedGroups(3, false, prefs.pinnedProjects);
+            if (ghosted.Count != board.Groups.Count || ghosted.Sum(kv => kv.Value.Tokens) != board.Sum.Tokens) return 56;
+            prefs.pinnedProjects.Clear();
+            prefs.pinnedProjects.Add(pDir);
+            ClearPinnedProjects();
+            if (prefs.pinnedProjects.Count != 0) return 57;
+
+            prefs.projectAliases.Clear();
+            SetProjectAlias(pDir, "  我的笔记\u0007  ");
+            if (!prefs.projectAliases.ContainsKey(pDir) || prefs.projectAliases[pDir] != "我的笔记") return 58;
+            if (Snapshot.ProjectLabel(pDir, data.projects, prefs.projectAliases) != "我的笔记") return 59;
+            if (Snapshot.ProjectLabel(pGit, data.projects, prefs.projectAliases) != "TokenBar") return 60;
+            SetProjectAlias(pDir, "");
+            if (prefs.projectAliases.ContainsKey(pDir)) return 61;
+            SetProjectAlias(pGit, "主力");
+            SetProjectAlias(pDir, "笔记");
+            ClearProjectAliases();
+            if (prefs.projectAliases.Count != 0) return 62;
+            SetProjectAlias(pGit, "abc");
+            SetProjectAlias(pGit, "   ");
+            if (prefs.projectAliases.Count != 0) return 63;
+            SetProjectAlias("bad", "x");
+            if (prefs.projectAliases.Count != 0) return 64;
+            prefs.pinnedProjects.Clear();
+            prefs.pinnedProjects.Add(pDir);
+            OpenProjectManager(pGit);
+            if (page != "projects" || editingProjectId != pGit) return 65;
+            OpenProjectManager("bad");
+            if (page != "projects" || editingProjectId != null) return 66;
+            OpenProjectManager("");
+            if (page != "projects" || editingProjectId != null) return 67;
+            prefs.pinnedProjects.Clear();
+            page = "main"; group = 3; editingProjectId = null;
+
+            agent = "codex";
+            FocusProject(pGit);
+            if (projectScope != pGit || group != 0 || priorAgentBeforeProject != "codex" || agent != "codex") return 25;
+            SelectGroup(0);
+            if (agent != null || group != 0 || projectScope != pGit) return 26;
+            var focused = Current();
+            if (focused.Today.Tokens != globalToday || focused.Models.Values.Sum() != globalModelTokens ||
+                focused.Groups.Values.Sum(t => t.Tokens) != focused.Sum.Tokens || focused.ProjectAgents[pGit].Count == 0) return 27;
+            SelectGroup(3);
+            if (projectScope != null || group != 3 || agent != "codex" || priorAgentBeforeProject != "") return 28;
+
+            FocusProject("");
+            if (projectScope != "" || group != 0) return 29;
+            ValidateFilters();
+            if (projectScope != "") return 30;
+            ExitProject();
+            if (projectScope != null || group != 3) return 31;
+
+            days = 14; agent = "claude"; FocusProject(pGit);
+            ChangeSource("gcp");
+            if (source != "gcp" || days != 0 || group != 1 || agent != null || projectScope != null || selected != null) return 32;
+            ChangeSource("local");
+            if (source != "local" || days != 14 || group != 0 || projectScope != null) return 33;
+            source = "";
+            FocusProject(pGit);
+            ChangeSource("local");
+            if (projectScope != pGit) return 34;
+            ChangeSource("");
+            if (projectScope != pGit) return 35;
+
+            var savedRows = data.rows;
+            data.rows = savedRows.Where(r => Snapshot.NormalizeProjectId(r.Length > 11 ? r[11] : null) != pGit).ToArray();
+            ValidateFilters();
+            if (projectScope != null || group != 3) return 36;
+            data.rows = savedRows;
+            SelectAgents(new[] { "claude" });
+            if (!prefs.manual || !prefs.selected.Contains("claude")) return 37;
+            SelectAgents(null);
+            if (prefs.manual) return 38;
+
+            prefs.projectLabels = false;
+            memoryLabels.Clear();
+            memoryLabels[pGit] = new ProjectInfo { name = "MemoryOnly", kind = "git", code = "0123" };
+            string savedName = data.projects[pGit].name;
+            data.projects[pGit].name = "";
+            var merged = Current();
+            if (Snapshot.ProjectLabel(pGit, data.projects) != "MemoryOnly") return 39;
+            data.projects[pGit].name = savedName;
+            prefs.projectLabels = true;
+            memoryLabels.Clear();
+
+            agent = null; projectScope = null; group = 3; days = 7; sortByCost = false; selected = null; source = "";
+            var views = new[]
             {
-                expanded = name == "expanded"; page = name == "compact" || expanded ? "main" : name;
+                new { name = "compact", page = "main", expand = false, g = 3, scope = (string)null },
+                new { name = "expanded", page = "main", expand = true, g = 0, scope = (string)null },
+                new { name = "settings", page = "settings", expand = true, g = 3, scope = (string)null },
+                new { name = "zone", page = "zone", expand = true, g = 3, scope = (string)null },
+                new { name = "prices", page = "prices", expand = true, g = 3, scope = (string)null },
+                new { name = "projects", page = "main", expand = true, g = 3, scope = (string)null },
+                new { name = "project-focus", page = "main", expand = true, g = 0, scope = pGit }
+            };
+            Action<string> capture = name =>
+            {
                 Render();
                 if (name == "compact") Show();
                 UpdateLayout();
@@ -62,7 +279,24 @@ namespace TokenBar
                 var enc = new PngBitmapEncoder();
                 enc.Frames.Add(BitmapFrame.Create(bmp));
                 using (var f = File.Create(Path.Combine(Root, "..", name + "-windows.png"))) enc.Save(f);
+            };
+            foreach (var view in views)
+            {
+                expanded = view.expand; page = view.page; group = view.g;
+                projectScope = view.scope; agent = null;
+                capture(view.name);
             }
+
+            prefs.projectAliases[pGit] = "主力项目";
+            prefs.projectAliases[pDir] = "随手笔记";
+            prefs.pinnedProjects.Clear();
+            prefs.pinnedProjects.Add(pDir);
+            expanded = true; page = "main"; group = 3; projectScope = null; agent = null; sortByCost = false; selected = null; days = 7; source = "";
+            capture("projects-pinned-windows");
+            page = "projects"; editingProjectId = null;
+            capture("project-manager-windows");
+            editingProjectId = pGit; Render();
+            editingProjectId = null; prefs.projectAliases.Clear(); prefs.pinnedProjects.Clear();
             Close(); return 0;
         }
     }

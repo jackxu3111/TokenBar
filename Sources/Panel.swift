@@ -5,28 +5,27 @@ struct Panel: View {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     var body: some View {
         VStack(spacing: 12) {
-            HStack(spacing: 9) {
+            HStack(spacing: 6) {
                 Image(nsImage: NSImage(named: "TokenBar") ?? NSApp.applicationIconImage)
                     .resizable().scaledToFit().frame(width: 33, height: 33)
                     .frame(width: 27, height: 27).accessibilityHidden(true)
-                Text(store.settings ? "设置" : store.pricing ? "模型定价" : "TokenBar").font(.title3.bold())
+                Text(store.managingProjects ? "项目管理" : store.settings ? "设置" : store.pricing ? "模型定价" : "TokenBar")
+                    .font(.title3.bold()).fixedSize()
                 if !store.pricing && !store.settings {
                     Divider().frame(height: 14)
-                    if store.agent.isEmpty {
+                    if store.projectScope == .all && store.agent.isEmpty {
                         Text(store.automaticAgents ? "全部智能体" : "已选 \(store.visibleAgents.count) 个").foregroundStyle(.secondary)
                     } else {
-                        Button(names[store.agent] ?? store.agent, systemImage: "chevron.left") {
-                            store.showAgents()
-                        }.buttonStyle(.borderless).help("返回全部智能体排行")
+                        ReturnButton(store: store)
                     }
                 }
-                Spacer()
+                Spacer(minLength: 0).layoutPriority(-1)
                 if !store.settings && !store.pricing && (store.source == "gcp" || store.snapshot.rows.contains { $0.source == "gcp" }) {
                     Picker("来源", selection: $store.source) {
                         Text("全部来源").tag("")
                         Text("仅本机").tag("local")
                         Text("GCP 历史").tag("gcp")
-                    }.labelsHidden().frame(width: 105).controlSize(.small)
+                    }.labelsHidden().frame(width: 98).controlSize(.small)
                         .help("合并 GCP 服务器快照与 Claude 备份，离线可用")
                 }
                 if store.busy {
@@ -35,15 +34,18 @@ struct Panel: View {
                     Button("刷新", systemImage: "arrow.clockwise") { Task { await store.refresh(forceFX: true) } }
                         .labelStyle(.iconOnly).buttonStyle(.borderless).help("刷新用量和汇率")
                 }
-                if !store.pricing {
+                if store.managingProjects {
+                    Button("返回设置", systemImage: "chevron.left", action: store.closeProjectManager)
+                        .controlSize(.small).fixedSize()
+                } else if !store.pricing {
                     Button(store.settings ? "完成" : "设置", systemImage: store.settings ? "checkmark" : "gearshape") {
                         store.settings.toggle()
-                    }.controlSize(.small).help("智能体与玻璃透明度")
+                    }.controlSize(.small).fixedSize().help("智能体、项目管理与玻璃透明度")
                 }
                 if !store.settings {
                     Button(store.pricing ? "返回看板" : "模型定价", systemImage: store.pricing ? "chevron.left" : "slider.horizontal.3") {
                         if store.pricing { store.pricing = false } else { store.openPricing() }
-                    }.controlSize(.small)
+                    }.controlSize(.small).fixedSize()
                 }
             }
             if store.settings { AgentSettings(store: store) } else if store.pricing { Pricing(store: store) } else { Dashboard(store: store) }
@@ -79,5 +81,46 @@ struct Panel: View {
         .clipShape(.rect(cornerRadius: 18, style: .continuous))
         .environment(\.colorScheme, .light)
         .tint(.ink)
+    }
+}
+
+private struct ReturnButton: View {
+    let store: Store
+
+    private var title: String {
+        switch store.projectScope {
+        case .all: names[store.agent] ?? store.agent
+        case .unknown: projectDisplayName("", projects: store.snapshot.projects)
+        case .project(let id): projectDisplayName(id, projects: store.snapshot.projects, aliases: store.projectAliases)
+        }
+    }
+
+    var body: some View {
+        let project = store.projectScope != .all
+        let label = title
+        let action = project ? "返回项目排行" : "返回全部智能体排行"
+        Button {
+            if project { store.exitProject() } else { store.showAgents() }
+        } label: {
+            HStack(spacing: 3) {
+                Image(systemName: "chevron.left").font(.caption.bold())
+                ViewThatFits(in: .horizontal) {
+                    Text(label).fixedSize()
+                    Text(label).font(.caption.weight(.medium)).fixedSize()
+                    if case .project(let pid) = store.projectScope {
+                        Text("项目 · \(projectCode(pid, projects: store.snapshot.projects))")
+                            .font(.caption).lineLimit(1).minimumScaleFactor(0.7)
+                    } else {
+                        Text(label).lineLimit(1).minimumScaleFactor(0.75)
+                    }
+                }
+            }
+            .font(.callout.weight(.medium)).foregroundStyle(Color.ink)
+            .padding(.horizontal, 8).padding(.vertical, 4)
+            .background(Color.ink.opacity(0.09), in: Capsule())
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain).frame(maxWidth: 140, alignment: .leading)
+        .accessibilityLabel("\(label)，\(action)").help("\(label) · \(action)")
     }
 }

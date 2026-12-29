@@ -3,16 +3,24 @@ import SwiftUI
     @MainActor static func main() async throws {
         let data = FileHandle.standardInput.readDataToEndOfFile()
         let snapshot = try JSONDecoder().decode(Snapshot.self,from:data)
-        let probe = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".py")
+        let path = URL(fileURLWithPath:CommandLine.arguments[1])
+        let probe = path.deletingLastPathComponent().appendingPathComponent(UUID().uuidString + ".py")
         defer { try? FileManager.default.removeItem(at: probe) }
         try "import sys,json;print(json.dumps(dict(rows=[],prices={},warnings=[sys.argv[1]],aliases={},detected=[])))".write(to:probe,atomically:true,encoding:.utf8)
         for id in ["Asia/Shanghai","America/Los_Angeles","Asia/Kathmandu"] {
             let result = try await Store.collect(at:probe,zone:TimeZone(identifier:id)!)
-            precondition(result.warnings == [id])
+            precondition(result.warnings == [id] && result.projects.isEmpty)
         }
+        let fixture = try projectFixture()
+        try checkProjects(fixture)
+        try checkProjectPreferences(fixture)
+        try await checkProjectStore(fixture, probe: probe)
         let report = Report(rows:snapshot.rows, prices:snapshot.prices, calendar: reportingCalendar(TimeZone(identifier:"Asia/Shanghai")!))
         precondition(report.sum.tokens == snapshot.rows.reduce(0) { $0 + $1.tokens.reduce(0,+) })
         precondition(report.groups.values.reduce(0) { $0+$1.tokens } == report.sum.tokens)
+        let split = Report(rows: snapshot.rows, prices: snapshot.prices, group: 3,
+                           calendar: reportingCalendar(TimeZone(identifier: "Asia/Shanghai")!), projects: snapshot.projects)
+        checkTotals(split, against: report.sum)
         print(report.sum.tokens,report.sum.requests,report.sum.money,report.sum.unknown,report.today)
         let sample = try JSONDecoder().decode(Entry.self, from: Data(#"["2025-01-01","opencode","foo","abc",1,1000000,1000000,1000000,1000000]"#.utf8))
         let long = try JSONDecoder().decode(Entry.self, from: Data(#"["2025-01-01","opencode","muse-ember","abc",1,1000000,0,0,0,"local",true]"#.utf8))
@@ -52,6 +60,7 @@ import SwiftUI
         fx.yuan = false
         let store = Store(fx: fx, automatic: false, defaults: defaults)
         store.snapshot = snapshot
+        precondition(store.group == 3 && store.projectScope == .all && !store.sortByCost)
         precondition(snapshot.aliases["*"] == "deepseek-v4-flash" && report.sum.unknown == 0)
         precondition(store.countStyle == .english)
         precondition(CountStyle.english.tokens(1_000) == "1K")
@@ -123,8 +132,10 @@ import SwiftUI
             store.agent = cloud.app
             let combined = store.report
             store.source = "local"
-            precondition(store.agent == cloud.app && store.selected == cloud.day)
-            precondition(combined.sum.tokens - store.report.sum.tokens == combined.gcpTokens)
+            let visible = store.visibleAgents.contains(cloud.app)
+            precondition(store.agent == (visible ? cloud.app : "") && store.selected == cloud.day)
+            if visible { precondition(combined.sum.tokens - store.report.sum.tokens == combined.gcpTokens) }
+            else { precondition(combined.sum.tokens == combined.gcpTokens) }
             store.source = ""
             store.selected = ""
             store.showAgents()
@@ -139,9 +150,10 @@ import SwiftUI
         precondition(store.rates["big-pickle"] == [1,2,3,4])
         precondition(store.rates["codex-auto-review"] == [5,6,7,8])
         store.overrides = original
+        store.selectGroup(0)
         for agent in Set(snapshot.rows.map(\.app)) {
             store.agent = agent
-            precondition(store.report.groups.keys.allSatisfy { $0 == (names[agent] ?? agent) })
+            precondition(store.report.groups.keys.allSatisfy { $0 == agent })
         }
         store.showModels(for: "opencode")
         precondition(store.agent == "opencode" && store.group == 1)
@@ -197,16 +209,54 @@ import SwiftUI
             store.pricing = false
         }
         store.updated = .now
-        let path = URL(fileURLWithPath:CommandLine.arguments[1])
-        for (file, dark, pricing) in [("compact",false,false),("dashboard",false,false),("dark",true,false),("prices",false,true),("gcp",false,false),("settings",false,false),("subset",false,false)] {
+        let panels = ["compact", "dashboard", "dark", "prices", "gcp", "settings", "subset",
+                      "projects", "projects-cost", "project-focus", "project-long", "project-unknown",
+                      "projects-pinned", "project-manager"]
+        for file in panels {
+            let dark = file == "dark", pricing = file == "prices"
             store.countStyle = file == "compact" ? .english : .chinese
             fx.yuan = dark || pricing
             store.expanded = file != "compact"
             store.pricing = pricing
-            store.group = dark ? 1 : 0
+            store.exitProject()
+            store.selectGroup(dark ? 1 : 0)
             store.source = file == "gcp" ? "gcp" : ""
             store.settings = file == "settings"
             if file == "subset" { store.setAgents(subset) }
+            store.sortByCost = file == "projects-cost"
+            if file == "projects" || file == "projects-cost" {
+                store.setAgents(nil)
+                store.days = 0
+                store.selectGroup(3)
+                if !snapshot.rows.contains(where: { !$0.project.isEmpty }) { store.snapshot = fixture }
+            }
+            if file == "project-focus" || file == "project-long" {
+                store.selectGroup(3)
+                let report = store.report
+                let id = report.ranking.first { !$0.isEmpty && (report.projectAgents[$0]?.count ?? 0) > 1 }
+                    ?? report.ranking.first { !$0.isEmpty }!
+                if file == "project-long" {
+                    let code = projectCode(id, projects: store.snapshot.projects)
+                    store.snapshot.projects[id] = ProjectInfo(name: String(repeating: "项目", count: 32), kind: "git", code: code)
+                }
+                store.focusProject(id)
+            }
+            if file == "project-unknown" { store.focusProject("") }
+            if file == "projects-pinned" {
+                store.snapshot = snapshot
+                store.selectGroup(3)
+                if store.report.projectCount < 3 { store.snapshot = fixture }
+                let ids = store.report.ranking.filter { !$0.isEmpty }
+                let main = ids.first { !(store.snapshot.projects[$0]?.name ?? "").isEmpty } ?? ids[0]
+                let second = ids.last { $0 != main }!
+                store.togglePinProject(second)
+                store.togglePinProject(main)
+                store.setProjectAlias("TokenBar 桌面端", for: main)
+                store.setProjectAlias("云端工具箱", for: second)
+                precondition(store.report.firstAfterPins != nil)
+            }
+            if file == "project-manager" { store.openProjectManager(editing: store.pinnedProjects.first) }
+            precondition(store.panelHeight == (file == "compact" ? 427 : 686))
             let view = NSHostingView(rootView: Panel(store:store).background(Color(nsColor:.windowBackgroundColor)))
             view.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
             view.frame = NSRect(x:0,y:0,width:564,height:store.panelHeight)
@@ -215,5 +265,335 @@ import SwiftUI
             view.cacheDisplay(in:view.bounds,to:bitmap)
             try bitmap.representation(using:.png,properties:[:])!.write(to:path.deletingLastPathComponent().appendingPathComponent(file+".png"))
         }
+        print("Project decoding, aggregation, ranking, aliases, pin order, navigation and privacy checks passed. Rendered \(panels.count) panels.")
+    }
+}
+
+private extension Check {
+    static let git = "aaaa110000000001", dir = "aaaa220000000002"
+    static let other = "cccc000000000003", cloud = "dddd000000000004"
+    static let unlabeled = "eeee000000000005"
+
+    static func projectFixture() throws -> Snapshot {
+        let today = dayKey(.now, calendar: reportingCalendar(TimeZone(identifier: "Asia/Shanghai")!))
+        let json = """
+        {
+          "rows": [
+            ["2025-01-01","codex","unit","",2,500,0,0,0],
+            ["\(today)","claude","unit","",1,22,0,0,0,"gcp"],
+            ["\(today)","codex","unit","",1,10,0,0,0,"local",true],
+            ["\(today)","codex","unit","1234567890abc",1,100,0,0,0,"local",false,"\(git)"],
+            ["\(today)","claude","premium","1234567890xyz",1,10,0,0,0,"local",true,"\(git)"],
+            ["\(today)","claude","missing","",1,5,0,0,0,"local",false,"\(git)"],
+            ["\(today)","claude","unit","",1,115,0,0,0,"local",false,"\(dir)"],
+            ["\(today)","codex","max","",1,20,0,0,0,"local",false,"\(other)"],
+            ["\(today)","claude","max","",1,20,0,0,0,"gcp",false,"\(cloud)"],
+            ["\(today)","opencode","excluded","",1,13,0,0,0,"local",false,"\(unlabeled)"],
+            ["\(today)","codex","unit","",1,2000,0,0,0,"local",false,"AAAA110000000001"]
+          ],
+          "projects": {
+            "\(git)": {"name":"Demo","kind":"git","code":"aaaa11"},
+            "\(dir)": {"name":"Demo","kind":"dir","code":"aaaa22"},
+            "\(other)": {"kind":"future","code":"cccc00"},
+            "\(cloud)": {"name":"Cloud","kind":"gcp"},
+            "\(unlabeled)": {}
+          },
+          "prices":{"unit":[1,0,0,0],"premium":[10,0,0,0],"max":[50,0,0,0]},
+          "warnings":[],"aliases":{},"detected":["codex","claude"]
+        }
+        """
+        return try JSONDecoder().decode(Snapshot.self, from: Data(json.utf8))
+    }
+
+    static func checkTotals(_ byProject: Report, against overview: Total) {
+        let totals = byProject.groups.values
+        precondition(byProject.assignedTokens + byProject.unassignedTokens == overview.tokens)
+        precondition(byProject.gitTokens + byProject.dirTokens == byProject.assignedTokens)
+        precondition(totals.reduce(0) { $0 + $1.tokens } == overview.tokens)
+        precondition(totals.reduce(0) { $0 + $1.unknown } == overview.unknown)
+        let difference = abs(totals.reduce(0) { $0 + $1.cost } - overview.cost)
+        precondition(difference <= 1e-8 + 1e-12 * max(1, abs(overview.cost)))
+    }
+
+    static func checkProjects(_ snapshot: Snapshot) throws {
+        let rows = snapshot.rows, labels = snapshot.projects
+        let empty = try JSONDecoder().decode(Snapshot.self, from: Data(#"{"rows":[],"projects":null,"prices":{},"aliases":{},"warnings":[],"detected":[]}"#.utf8))
+        precondition(empty.projects.isEmpty)
+        precondition(rows[0].source == "local" && !rows[0].longContext && rows[0].project.isEmpty)
+        precondition(rows[1].source == "gcp" && !rows[1].longContext && rows[1].project.isEmpty)
+        precondition(rows[2].source == "local" && rows[2].longContext && rows[2].project.isEmpty)
+        precondition(rows[3].project == git && rows[4].longContext && rows[10].project.isEmpty)
+        for invalid in ["", "1234", git + "0", git.uppercased(), "zzzz000000000000", "０123456789abcdef"] {
+            precondition(normalizeProjectID(invalid).isEmpty)
+        }
+        precondition(labels[other]?.kind == "dir" && labels[unlabeled]?.code == "")
+        precondition(projectDisplayName("", projects: labels) == "未归类")
+        precondition(projectDisplayName(git, projects: labels) == "Demo · aaaa11")
+        precondition(projectDisplayName(dir, projects: labels) == "Demo · aaaa22")
+        precondition(projectDisplayName(cloud, projects: labels) == "Cloud")
+        precondition(projectDisplayName(other, projects: labels) == "项目 · cccc00")
+        precondition(projectDisplayName(unlabeled, projects: labels) == "项目 · eeee")
+        precondition(projectDisplayName(git, projects: [:]) == "项目 · aaaa")
+
+        let calendar = reportingCalendar(TimeZone(identifier: "Asia/Shanghai")!)
+        let agents: Set<String> = ["codex", "claude"]
+        let filtered = Report(rows: rows, prices: snapshot.prices, days: 1, agent: "claude", group: 1,
+                              source: "local", included: agents, calendar: calendar, projectScope: .project(git), projects: labels)
+        precondition(filtered.models["excluded"] == nil && filtered.models["max"] == 40)
+        precondition(filtered.today == 2260 && filtered.currentDay.unknown == 5)
+        precondition(filtered.sum.tokens == 15 && filtered.sum.unknown == 5 && abs(filtered.sum.cost - 0.0003) < 1e-12)
+        precondition(filtered.daily.count == 1 && filtered.daily[rows[1].day]?.tokens == 15)
+        precondition(filtered.lastGCPDay == nil && filtered.groups["premium"]?.tokens == 10)
+        let history = Report(rows: rows, days: 1, selected: rows[0].day, calendar: calendar, projectScope: .unknown)
+        precondition(history.sum.tokens == 500 && history.daily.count == 2 && history.unassignedTokens == 500)
+        precondition(history.lastGCPDay == rows[1].day && history.gcpTokens == 0)
+        let sessions = Report(rows: rows, group: 2, calendar: calendar, projectScope: .project(git))
+        precondition(Set(sessions.ranking) == ["codex\t1234567890", "claude\t1234567890", "claude\t"])
+        let all = Report(rows: rows, prices: snapshot.prices, group: 3, calendar: calendar, projects: labels)
+        precondition(all.gitTokens == 115 && all.dirTokens == 168 && all.unassignedTokens == 2532)
+        precondition(all.projectCount == 5 && all.gitProjectCount == 1 && all.dirProjectCount == 4)
+        precondition(all.projectAgents[git] == ["codex": 100, "claude": 15] && all.gcpTokens == 42)
+        precondition(all.ranking == [git, dir, other, cloud, unlabeled, ""])
+        let cost = Report(rows: rows.reversed(), prices: snapshot.prices, group: 3, calendar: calendar,
+                          sortByCost: true, projects: labels)
+        precondition(cost.ranking == [other, cloud, git, dir, unlabeled, ""])
+        let nearTie = Report(rows: [rows[3], rows[7]], prices: ["unit": [1,0,0,0], "max": [5.00000001,0,0,0]],
+                             group: 3, calendar: calendar, sortByCost: true)
+        precondition(nearTie.ranking == [git, other])
+
+        for source in ["", "local", "gcp"] {
+            for selected in ["", rows[0].day, rows[1].day, "1999-01-01"] {
+                for agent in ["", "claude"] {
+                    let overview = Report(rows: rows, prices: snapshot.prices, selected: selected, agent: agent,
+                                          source: source, included: agents, calendar: calendar)
+                    let byProject = Report(rows: rows, prices: snapshot.prices, selected: selected, agent: agent,
+                                           group: 3, source: source, included: agents, calendar: calendar, projects: labels)
+                    checkTotals(byProject, against: overview.sum)
+                    for (key, value) in byProject.groups {
+                        let focus = Report(rows: rows, prices: snapshot.prices, selected: selected, agent: agent,
+                                           source: source, included: agents, calendar: calendar,
+                                           projectScope: key.isEmpty ? .unknown : .project(key), projects: labels)
+                        precondition(focus.sum.tokens == value.tokens && focus.sum.unknown == value.unknown)
+                        precondition(focus.sum.cost == value.cost && focus.today == overview.today)
+                        precondition(focus.currentDay.cost == overview.currentDay.cost && focus.models == overview.models)
+                    }
+                }
+            }
+        }
+    }
+
+    @MainActor static func checkProjectPreferences(_ fixture: Snapshot) throws {
+        let suite = "TokenBar.ProjectPreferences." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let fx = Exchange(defaults: defaults)
+        func launch() -> Store { Store(fx: fx, automatic: false, defaults: defaults, script: nil) }
+        let archive = "ff00000000000009", absent = "0000111122223333"
+        let bidi = "\u{202A}\u{202B}\u{202C}\u{202D}\u{202E}\u{2066}\u{2067}\u{2068}\u{2069}\u{200E}\u{200F}\u{061C}"
+        precondition(cleanProjectAlias("  开\n发\u{0}\t\(bidi)测试\r ") == "开发测试")
+        precondition(cleanProjectAlias(" \t\(bidi)\u{0085} ") == "")
+        let long = String(repeating: "👩‍💻", count: 64)
+        precondition(cleanProjectAlias(" " + long + "超长") == long)
+        let invalid = ["", "BAD", git.uppercased(), git + "0"]
+        defaults.set(invalid + [dir, git, dir, absent, git], forKey: "pinnedProjects")
+        var aliases = [archive: " Cloud\n", git: " \(bidi) ", dir: "\t前端\(bidi) "]
+        for id in invalid { aliases[id] = "不可用" }
+        defaults.set(try JSONEncoder().encode(aliases), forKey: "projectAliases")
+        let store = launch()
+        store.snapshot = fixture
+        store.days = 0
+        precondition(store.pinnedProjects == [dir, git, absent])
+        precondition(store.projectAliases == [dir: "前端", archive: "Cloud"])
+        for id in invalid {
+            store.togglePinProject(id)
+            store.setProjectAlias("测试", for: id)
+            precondition(!store.isProjectPinned(id) && store.projectAliases[id] == nil)
+        }
+        func title(_ pid: String) -> String {
+            projectDisplayName(pid, projects: fixture.projects, aliases: store.projectAliases)
+        }
+        precondition(title("") == "未归类" && title(dir) == "前端" && title(git) == "Demo")
+        precondition(title(archive) == "Cloud · ff00" && title(cloud) == "Cloud · dddd")
+        store.setProjectAlias(" Demo\n", for: other)
+        precondition(title(git) == "Demo · aaaa11" && title(other) == "Demo · cccc00")
+        store.setProjectAlias("  \(bidi)", for: other)
+        precondition(title(other) == "项目 · cccc00" && store.projectAliases[other] == nil)
+        store.setProjectAlias("", for: dir)
+        precondition(title(dir) == "Demo · aaaa22" && title(git) == "Demo · aaaa11")
+        store.setProjectAlias("  主\t项目 ", for: git)
+        precondition(store.report.projectNames?[git] == "主项目" && store.report.projectNames?[dir] == "Demo")
+        let titles = ProjectNames(projects: fixture.projects, aliases: store.projectAliases)
+        precondition(titles.matching(store.allProjectIDs, query: " 主项 ") == [git])
+        precondition(titles.matching(store.allProjectIDs, query: "dEmO") == [dir, git])
+        precondition(titles.matching(store.allProjectIDs, query: "AAAA11") == [git])
+        precondition(titles.matching(store.allProjectIDs, query: "不存在").isEmpty)
+        precondition(store.projectTotals[git] == 115 && store.projectTotals[""] == nil)
+        precondition(Set(store.allProjectIDs) == Set(fixture.projects.keys).union([archive, absent]))
+        precondition(store.allProjectIDs.prefix(3) == [dir, git, absent])
+        let overview = Report(rows: fixture.rows, prices: fixture.prices, calendar: store.calendar).sum
+        store.togglePinProject(unlabeled)
+        precondition(store.pinnedProjects == [unlabeled, dir, git, absent])
+        store.movePinnedProject(unlabeled, by: -1)
+        store.movePinnedProject(absent, by: 1)
+        store.movePinnedProject(git, by: Int.max)
+        store.movePinnedProject(other, by: -1)
+        precondition(store.pinnedProjects == [unlabeled, dir, git, absent])
+        store.movePinnedProject(git, by: -1)
+        precondition(store.pinnedProjects == [unlabeled, git, dir, absent])
+        store.movePinnedProject(git, by: 1)
+        store.togglePinProject(git)
+        let restored = launch()
+        precondition(restored.pinnedProjects == [unlabeled, dir, absent])
+        precondition(restored.projectAliases == [archive: "Cloud", git: "主项目"])
+        for cost in [false, true] {
+            store.sortByCost = cost
+            let report = store.report
+            let normal = cost ? [other, cloud, git] : [git, other, cloud]
+            precondition(report.ranking == [unlabeled, dir] + normal + [""])
+            precondition(report.firstAfterPins == normal.first && report.groups[absent] == nil)
+            checkTotals(report, against: overview)
+        }
+        store.source = "local"
+        store.setAgents(["codex"])
+        precondition(store.report.firstAfterPins == nil && store.report.ranking == [other, git, ""])
+        store.setAgents(["opencode"])
+        precondition(store.report.ranking == [unlabeled] && store.report.firstAfterPins == nil)
+        store.setAgents([])
+        precondition(store.report.groups.isEmpty && store.report.sum.tokens == 0 && store.allProjectIDs.count == 7)
+        store.setAgents(nil)
+        store.source = ""
+        store.clearPinnedProjects()
+        store.clearProjectAliases()
+        precondition(store.report.ranking == [other, cloud, git, dir, unlabeled, ""])
+        precondition(store.allProjectIDs == [git, dir, cloud, other, unlabeled])
+        store.snapshot.projects.removeValue(forKey: other)
+        store.snapshot.projects[archive] = ProjectInfo(name: "Archive", kind: "dir", code: "ff00")
+        precondition(store.allProjectIDs.contains(other) && store.allProjectIDs.last == archive)
+        precondition(launch().pinnedProjects.isEmpty && launch().projectAliases.isEmpty)
+        store.openProjectManager(editing: git)
+        precondition(store.settings && store.managingProjects && store.editingProjectID == git && store.panelHeight == 686)
+        store.closeProjectManager()
+        precondition(store.settings && !store.managingProjects && store.editingProjectID == nil)
+        store.openProjectManager(editing: "")
+        precondition(store.editingProjectID == nil)
+        store.openProjectManager(editing: dir)
+        store.settings = false
+        precondition(!store.managingProjects && store.editingProjectID == nil && store.panelHeight == 427)
+    }
+
+    @MainActor static func checkProjectStore(_ fixture: Snapshot, probe: URL) async throws {
+        let suite = "TokenBar.ProjectTests." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let fx = Exchange(defaults: defaults)
+        await fx.refresh { Data(#"{"base":"USD","quote":"CNY","date":"2026-01-05","rate":7.1}"#.utf8) }
+        let store = Store(fx: fx, automatic: false, defaults: defaults, script: probe)
+        store.snapshot = fixture
+        precondition(store.persistProjectLabels && store.group == 3)
+        let menu = store.menuText
+        store.days = 30
+        store.selected = fixture.rows[1].day
+        store.agent = "codex"
+        store.focusProject(git)
+        precondition(store.projectScope == .project(git) && store.group == 0 && store.agent == "codex")
+        precondition(store.report.ranking == ["codex"] && store.menuText == menu)
+        store.selectGroup(0)
+        precondition(store.agent.isEmpty && Set(store.report.ranking) == ["codex", "claude"])
+        store.showModels(for: "claude")
+        precondition(store.group == 1 && store.agent == "claude" && store.projectScope == .project(git))
+        precondition(store.menuText == menu && store.report.sum.tokens == 15)
+        store.selectGroup(0)
+        precondition(store.agent.isEmpty && store.group == 0 && store.projectScope == .project(git))
+        store.selectGroup(3)
+        precondition(store.projectScope == .all && store.agent == "codex" && store.group == 3)
+        precondition(store.days == 30 && store.selected == fixture.rows[1].day)
+        store.focusProject("")
+        precondition(store.projectScope == .unknown && store.report.sum.tokens == 2010)
+        store.showModels(for: "claude")
+        store.exitProject()
+        precondition(store.agent == "codex" && store.group == 3 && store.projectScope == .all)
+        store.focusProject(git)
+        store.selected = "1999-01-01"
+        for source in ["local", ""] {
+            store.source = source
+            precondition(store.projectScope == .project(git) && store.selected == "1999-01-01")
+            precondition(store.report.sum.tokens == 0 && store.agent == "codex")
+        }
+        store.setAgents(["claude"])
+        precondition(store.agent.isEmpty && store.projectScope == .project(git))
+        store.exitProject()
+        precondition(store.agent.isEmpty)
+        store.focusProject(git)
+        store.setAgents(["opencode"])
+        precondition(store.projectScope == .all && store.group == 3)
+        store.focusProject("")
+        store.setAgents([])
+        precondition(store.projectScope == .unknown && store.report.groups.isEmpty)
+        store.setAgents(nil)
+        store.exitProject()
+        store.focusProject(cloud)
+        store.source = "local"
+        precondition(store.projectScope == .all && store.group == 3 && store.selected == "1999-01-01")
+        store.agent = "codex"
+        store.focusProject(git)
+        store.source = "gcp"
+        precondition(store.projectScope == .all && store.days == 0 && store.selected.isEmpty)
+        precondition(store.group == 1 && store.agent.isEmpty && store.today == 42)
+        store.selectGroup(3)
+        store.focusProject(cloud)
+        store.showModels(for: "claude")
+        store.selected = fixture.rows[1].day
+        store.source = ""
+        precondition(store.days == 30 && store.group == 0 && store.selected.isEmpty)
+        precondition(store.projectScope == .all && store.agent.isEmpty)
+        store.focusProject(git)
+        store.exitProject()
+        precondition(store.agent.isEmpty)
+
+        // A stand-in collector echoes its actual command line and only emits synthetic rows.
+        func writeProbe(name: String, code: String = "aaaa", present: Bool = true) throws {
+            let program = """
+            import json, sys
+            rows = [["2025-01-01","codex","unit","",1,12,0,0,0,"local",False,"\(git)"]] if \(present ? "True" : "False") else []
+            projects = {"\(git)":dict(name="\(name)",kind="git",code="\(code)")} if rows else {}
+            print(json.dumps(dict(rows=rows,projects=projects,prices={},warnings=sys.argv[1:],aliases={},detected=[])))
+            """
+            try program.write(to: probe, atomically: true, encoding: .utf8)
+        }
+        func toggleLabels(_ enabled: Bool) async throws {
+            let previous = store.updated
+            store.persistProjectLabels = enabled
+            precondition(defaults.bool(forKey: "persistProjectLabels") == enabled)
+            let deadline = ContinuousClock.now + .seconds(5)
+            while store.updated == previous && ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            precondition(store.updated != previous && !store.busy)
+            precondition(store.snapshot.warnings == (enabled ? ["Asia/Shanghai"] : ["Asia/Shanghai", "--no-project-labels"]))
+        }
+        store.selected = "1999-01-01"
+        store.focusProject(git)
+        try writeProbe(name: "")
+        try await toggleLabels(false)
+        precondition(store.projectScope == .project(git) && store.snapshot.projects[git]?.name == "")
+        try writeProbe(name: "Live")
+        await store.refresh()
+        try writeProbe(name: "", code: "aaaa11")
+        await store.refresh()
+        precondition(store.snapshot.projects[git]?.name == "Live" && store.snapshot.projects[git]?.code == "aaaa11")
+        let relaunched = Store(fx: fx, automatic: false, defaults: defaults, script: probe)
+        precondition(!relaunched.persistProjectLabels)
+        await relaunched.refresh()
+        precondition(relaunched.snapshot.projects[git]?.name == "")
+        try await toggleLabels(true)
+        precondition(store.snapshot.projects[git]?.name == "")
+        try await toggleLabels(false)
+        precondition(store.snapshot.projects[git]?.name == "")
+        try writeProbe(name: "", present: false)
+        await store.refresh()
+        precondition(store.projectScope == .all && store.group == 3 && store.selected == "1999-01-01")
+        store.focusProject("")
+        await store.refresh()
+        precondition(store.projectScope == .unknown && store.report.sum.tokens == 0)
     }
 }

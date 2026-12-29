@@ -26,6 +26,9 @@ namespace TokenBar
         public DateTime checkedUtc;
         public List<string> order = new List<string>(Dashboard.Names.Keys);
         public List<string> selected = new List<string>();
+        public bool projectLabels = true;
+        public Dictionary<string, string> projectAliases = new Dictionary<string, string>();
+        public List<string> pinnedProjects = new List<string>();
     }
 
     sealed partial class Dashboard : Window
@@ -53,15 +56,38 @@ namespace TokenBar
             prices = new Dictionary<string, double[]>(),
             aliases = new Dictionary<string, string>(),
             warnings = new string[0],
+            projects = new Dictionary<string, ProjectInfo>(),
             today = DateTime.Today.ToString("yyyy-MM-dd")
         };
         string source = "", agent = null, page = "main", error = "", sync = "", lastZone = "";
-        int days = 7, prior = 7, group;
-        bool expanded, byCost, busy, dragging;
+        string projectScope = null, priorAgentBeforeProject = "", editingProjectId = null;
+        int days = 7, prior = 7, group = 3;
+        bool expanded, byCost, busy, dragging, sortByCost, labelClearPending;
+        readonly Dictionary<string, ProjectInfo> memoryLabels = new Dictionary<string, ProjectInfo>();
         DateTime? selected;
         DateTime Today => DateTime.ParseExact(data.today, "yyyy-MM-dd", CultureInfo.InvariantCulture);
         HashSet<string> Included => prefs.manual ? new HashSet<string>(prefs.selected) : null;
-        Report Current() => new Report(data, Today, days, selected, agent, group, custom, source, Included);
+        Report Current()
+        {
+            var merged = data.projects != null
+                ? new Dictionary<string, ProjectInfo>(data.projects)
+                : new Dictionary<string, ProjectInfo>();
+            if (!prefs.projectLabels)
+            {
+                foreach (var kv in memoryLabels)
+                {
+                    ProjectInfo current;
+                    if (!merged.TryGetValue(kv.Key, out current) || current == null || String.IsNullOrEmpty(current.name))
+                    {
+                        string kind = current != null && !String.IsNullOrEmpty(current.kind) ? current.kind : kv.Value.kind;
+                        string code = current != null && !String.IsNullOrEmpty(current.code) ? current.code : kv.Value.code;
+                        merged[kv.Key] = new ProjectInfo { name = kv.Value.name, kind = kind, code = code };
+                    }
+                }
+            }
+            data.projects = merged;
+            return new Report(data, Today, days, selected, agent, group, custom, source, Included, projectScope, sortByCost);
+        }
         string[] Available() => data.rows.Select(r => (string)r[1]).Concat(data.detected).Distinct().ToArray();
         string[] VisibleAgents()
         {
@@ -123,6 +149,19 @@ namespace TokenBar
             prefs.order = (prefs.order ?? new List<string>()).Where(k => !String.IsNullOrEmpty(k))
                 .Concat(Names.Keys).Distinct().ToList();
             prefs.selected = (prefs.selected ?? new List<string>()).Where(k => !String.IsNullOrEmpty(k)).Distinct().ToList();
+            if (prefs.projectAliases == null) prefs.projectAliases = new Dictionary<string, string>();
+            var cleanedAliases = new Dictionary<string, string>();
+            foreach (var kv in prefs.projectAliases)
+            {
+                string pid = Snapshot.NormalizeProjectId(kv.Key);
+                if (pid == "") continue;
+                string name = Snapshot.CleanProjectAlias(kv.Value);
+                if (String.IsNullOrEmpty(name)) continue;
+                cleanedAliases[pid] = name;
+            }
+            prefs.projectAliases = cleanedAliases;
+            prefs.pinnedProjects = (prefs.pinnedProjects ?? new List<string>())
+                .Where(p => Snapshot.NormalizeProjectId(p) != "").Distinct().ToList();
             foreach (var key in custom.Where(k => k.Value == null || k.Value.Length != 4 ||
                 k.Value.Any(v => !(v >= 0 && v < 1e9))).Select(k => k.Key).ToList())
             {
@@ -136,29 +175,174 @@ namespace TokenBar
             FontFamily = new FontFamily("Segoe UI, Microsoft YaHei UI"); FontSize = 13;
             ShowActivated = false; WindowStartupLocation = WindowStartupLocation.Manual;
             Content = frame;
-            PreviewKeyDown += (s, e) => { if (e.Key == Key.Escape) Dismiss(); };
+            PreviewKeyDown += (s, e) =>
+            {
+                if (e.Key == Key.Escape && page == "projects" && !String.IsNullOrEmpty(editingProjectId))
+                {
+                    editingProjectId = null; Render(); e.Handled = true; return;
+                }
+                if (e.Key == Key.Escape) Dismiss();
+            };
             PreviewMouseDown += (s, e) => { if (!IsActive) Activate(); };
             Deactivated += (s, e) => { if (!smoke && !menuOpen) Dismiss(); };
             Closed += (s, e) => { badge?.Close(); tray.Dispose(); poll.Stop(); hover.Stop(); };
             if (!testing) InitTray();
         }
+        void FocusProject(string pid)
+        {
+            if (projectScope == null) priorAgentBeforeProject = agent ?? "";
+            projectScope = Snapshot.NormalizeProjectId(pid);
+            group = 0;
+        }
+        void ExitProject()
+        {
+            if (projectScope == null) return;
+            projectScope = null;
+            group = 3;
+            agent = priorAgentBeforeProject != "" && VisibleAgents().Contains(priorAgentBeforeProject) ? priorAgentBeforeProject : null;
+            priorAgentBeforeProject = "";
+        }
+        void SelectGroup(int target)
+        {
+            if (projectScope != null)
+            {
+                if (target == 3) { ExitProject(); return; }
+                if (target == 0) { agent = null; group = 0; return; }
+            }
+            group = target;
+        }
+        void ValidateFilters()
+        {
+            if (agent != null && !VisibleAgents().Contains(agent)) agent = null;
+            if (String.IsNullOrEmpty(projectScope)) return;
+            string pid = projectScope;
+            bool found = data.rows.Any(r =>
+            {
+                string app = (string)r[1];
+                if (Included != null && !Included.Contains(app)) return false;
+                string origin = r.Length > 9 && r[9] != null ? r[9].ToString() : "local";
+                if (source != "" && origin != source) return false;
+                return Snapshot.NormalizeProjectId(r.Length > 11 ? r[11] : null) == pid;
+            });
+            if (!found) ExitProject();
+        }
+        void RestoreMemoryLabels(Snapshot loaded)
+        {
+            if (loaded.projects == null) loaded.projects = new Dictionary<string, ProjectInfo>();
+            foreach (var key in loaded.projects.Keys.ToList())
+            {
+                var info = loaded.projects[key];
+                if (info == null) continue;
+                if (!String.IsNullOrEmpty(info.name))
+                    memoryLabels[key] = new ProjectInfo { name = info.name, kind = info.kind, code = info.code };
+                else
+                {
+                    ProjectInfo prev;
+                    if (memoryLabels.TryGetValue(key, out prev) && !String.IsNullOrEmpty(prev.name))
+                        loaded.projects[key] = new ProjectInfo { name = prev.name, kind = info.kind, code = info.code };
+                }
+            }
+            foreach (var row in loaded.rows)
+            {
+                string pid = Snapshot.NormalizeProjectId(row.Length > 11 ? row[11] : null);
+                if (pid == "" || loaded.projects.ContainsKey(pid)) continue;
+                ProjectInfo prev;
+                if (memoryLabels.TryGetValue(pid, out prev))
+                    loaded.projects[pid] = new ProjectInfo { name = prev.name, kind = prev.kind, code = prev.code };
+            }
+        }
+        void SetProjectLabels(bool enabled)
+        {
+            if (prefs.projectLabels == enabled) return;
+            prefs.projectLabels = enabled;
+            if (!enabled) { memoryLabels.Clear(); labelClearPending = true; }
+            Save(); Render();
+            _ = RefreshUsage();
+        }
+        string ProjectAutoName(string pid)
+        {
+            if (String.IsNullOrEmpty(pid)) return "未归类";
+            ProjectInfo info = null;
+            if (data.projects != null) data.projects.TryGetValue(pid, out info);
+            if (info != null && !String.IsNullOrEmpty(info.name)) return info.name;
+            string code = info != null && !String.IsNullOrEmpty(info.code) ? info.code : pid.Substring(0, Math.Min(4, pid.Length));
+            return "项目 · " + code;
+        }
+        void SetProjectAlias(string pid, string raw)
+        {
+            pid = Snapshot.NormalizeProjectId(pid);
+            if (pid == "") return;
+            string name = Snapshot.CleanProjectAlias(raw);
+            if (String.IsNullOrEmpty(name)) prefs.projectAliases.Remove(pid);
+            else prefs.projectAliases[pid] = name;
+            Save();
+        }
+        void ClearProjectAliases()
+        {
+            prefs.projectAliases.Clear();
+            Save();
+        }
+        bool IsProjectPinned(string pid)
+        {
+            return pid != null && prefs.pinnedProjects.Contains(pid);
+        }
+        void TogglePinProject(string pid)
+        {
+            pid = Snapshot.NormalizeProjectId(pid);
+            if (pid == "") return;
+            if (prefs.pinnedProjects.Contains(pid)) prefs.pinnedProjects.Remove(pid);
+            else prefs.pinnedProjects.Insert(0, pid);
+            Save();
+        }
+        void MovePinnedProject(string pid, int delta)
+        {
+            if (delta != -1 && delta != 1) return;
+            int i = prefs.pinnedProjects.IndexOf(pid);
+            if (i < 0) return;
+            int j = i + delta;
+            if (j < 0 || j >= prefs.pinnedProjects.Count) return;
+            prefs.pinnedProjects.RemoveAt(i);
+            prefs.pinnedProjects.Insert(j, pid);
+            Save();
+        }
+        void ClearPinnedProjects()
+        {
+            prefs.pinnedProjects.Clear();
+            Save();
+        }
+        void OpenProjectManager(string editPid = null)
+        {
+            page = "projects";
+            string normalized = editPid != null ? Snapshot.NormalizeProjectId(editPid) : "";
+            editingProjectId = normalized != "" ? normalized : null;
+            Render();
+        }
         async Task RefreshUsage(bool force = false)
         {
-            if (busy) return;
+            if (busy)
+            {
+                if (!prefs.projectLabels) labelClearPending = true;
+                return;
+            }
+            bool persist = prefs.projectLabels && !labelClearPending;
+            labelClearPending = false;
             busy = true;
             string zone = prefs.zone;
             try
             {
-                var loaded = await Snapshot.Read(zone);
-                if (zone != prefs.zone) return;
+                var loaded = await Snapshot.Read(zone, persist);
+                if (zone != prefs.zone || persist != prefs.projectLabels || labelClearPending) return;
+                if (!persist) RestoreMemoryLabels(loaded);
                 data = loaded; lastZone = zone;
-                sync = loaded.clock;
+                if (data.rows == null) data.rows = new object[0][];
+                if (data.warnings == null) data.warnings = new string[0];
+                sync = loaded.clock ?? "";
                 if (TimeSpan.TryParse(sync, out var time))
                 {
                     poll.Interval = TimeSpan.FromSeconds(Math.Min(120, Math.Max(1, 86401 - time.TotalSeconds)));
                 }
                 prefs.order = prefs.order.Concat(Available().OrderBy(k => k)).Distinct().ToList();
-                if (agent != null && !VisibleAgents().Contains(agent)) agent = null;
+                ValidateFilters();
                 error = data.warnings.Length > 0 ? "部分日志异常 · " + String.Join(", ", data.warnings) : "";
                 UpdateTray();
                 if (IsVisible && page == "main" && !dragging) Render();
@@ -182,7 +366,7 @@ namespace TokenBar
             finally
             {
                 busy = false;
-                if (zone != prefs.zone) _ = RefreshUsage();
+                if (zone != prefs.zone || persist != prefs.projectLabels || labelClearPending) _ = RefreshUsage();
                 else if (IsVisible && (page == "main" || page == "settings") && !dragging && Mouse.Captured == null) Render();
             }
         }

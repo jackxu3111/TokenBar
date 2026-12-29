@@ -1,9 +1,96 @@
 import Foundation
 
+func normalizeProjectID(_ raw: String) -> String {
+    guard raw.utf8.count == 16, raw.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else { return "" }
+    return raw
+}
+
+struct ProjectInfo: Decodable, Sendable {
+    var name: String
+    let kind, code: String
+}
+
+extension ProjectInfo {
+    private enum CodingKeys: CodingKey { case name, kind, code }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+        let type = try c.decodeIfPresent(String.self, forKey: .kind) ?? "dir"
+        kind = ["git", "gcp"].contains(type) ? type : "dir"
+        code = try c.decodeIfPresent(String.self, forKey: .code) ?? ""
+    }
+}
+
+enum ProjectScope: Equatable, Sendable {
+    case all, unknown, project(String)
+
+    func includes(_ pid: String) -> Bool {
+        switch self {
+        case .all: true
+        case .unknown: pid.isEmpty
+        case .project(let id): pid == id
+        }
+    }
+}
+
+func projectCode(_ pid: String, projects: [String: ProjectInfo]) -> String {
+    let code = projects[pid]?.code ?? ""
+    return code.isEmpty ? String(pid.prefix(4)) : code
+}
+
+func cleanProjectAlias(_ raw: String) -> String {
+    let scalars = raw.unicodeScalars.filter {
+        !$0.properties.isBidiControl && $0.properties.generalCategory != .control && !CharacterSet.newlines.contains($0)
+    }
+    return String(String(scalars).trimmingCharacters(in: .whitespacesAndNewlines).prefix(64))
+}
+
+// Resolve duplicates across the entire snapshot, including names saved for absent projects.
+struct ProjectNames {
+    private let projects: [String: ProjectInfo]
+    private let bases: [String: String]
+    private let duplicates: Set<String>
+
+    init(projects: [String: ProjectInfo], aliases: [String: String]) {
+        self.projects = projects
+        var bases = projects.mapValues(\.name)
+        for (pid, alias) in aliases where !alias.isEmpty { bases[pid] = alias }
+        var seen = Set<String>(), duplicates = Set<String>()
+        for name in bases.values where !name.isEmpty && !seen.insert(name).inserted {
+            duplicates.insert(name)
+        }
+        self.bases = bases
+        self.duplicates = duplicates
+    }
+
+    subscript(pid: String) -> String {
+        guard !pid.isEmpty else { return "未归类" }
+        let suffix = projectCode(pid, projects: projects)
+        guard let name = bases[pid], !name.isEmpty else { return "项目 · " + suffix }
+        return duplicates.contains(name) ? name + " · " + suffix : name
+    }
+
+    func matching(_ ids: [String], query: String) -> [String] {
+        let search = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !search.isEmpty else { return ids }
+        return ids.filter { id in
+            self[id].localizedCaseInsensitiveContains(search) ||
+                projects[id]?.name.localizedCaseInsensitiveContains(search) == true ||
+                projectCode(id, projects: projects).localizedCaseInsensitiveContains(search)
+        }
+    }
+}
+
+func projectDisplayName(_ pid: String, projects: [String: ProjectInfo], aliases: [String: String] = [:]) -> String {
+    ProjectNames(projects: projects, aliases: aliases)[pid]
+}
+
 struct Entry: Decodable, Sendable {
     let day, app, model, session: String
     let source: String
     let longContext: Bool
+    let project: String
     let count: Int
     let tokens: [Int]
     init(from decoder: Decoder) throws {
@@ -14,8 +101,9 @@ struct Entry: Decodable, Sendable {
         session = try c.decode(String.self)
         count = try c.decode(Int.self)
         tokens = try (0..<4).map { _ in try c.decode(Int.self) }
-        source = c.isAtEnd ? "local" : try c.decode(String.self)
-        longContext = c.isAtEnd ? false : try c.decode(Bool.self)
+        source = c.isAtEnd ? "local" : try c.decodeIfPresent(String.self) ?? "local"
+        longContext = c.isAtEnd ? false : try c.decodeIfPresent(Bool.self) ?? false
+        project = c.isAtEnd ? "" : normalizeProjectID((try? c.decode(String.self)) ?? "")
     }
 }
 
@@ -25,6 +113,22 @@ struct Snapshot: Decodable, Sendable {
     let warnings: [String]
     let aliases: [String:String]
     let detected: Set<String>
+    var projects: [String: ProjectInfo] = [:]
+}
+
+extension Snapshot {
+    private enum CodingKeys: CodingKey { case rows, prices, warnings, aliases, detected, projects }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        rows = try c.decode([Entry].self, forKey: .rows)
+        prices = try c.decode([String: [Double]].self, forKey: .prices)
+        warnings = try c.decode([String].self, forKey: .warnings)
+        aliases = try c.decode([String: String].self, forKey: .aliases)
+        detected = try c.decode(Set<String>.self, forKey: .detected)
+        let labels = try c.decodeIfPresent([String: ProjectInfo].self, forKey: .projects) ?? [:]
+        projects = labels.filter { !normalizeProjectID($0.key).isEmpty }
+    }
 }
 
 struct Total {
@@ -87,7 +191,19 @@ struct Report {
     var currentDay = Total()
     var today: Int { currentDay.tokens }
     var ranking: [String] = []
-    init(rows: [Entry] = [], prices: [String:[Double]] = [:], days: Int = 0, selected: String = "", agent: String = "", group: Int = 0, source: String = "", included: Set<String>? = nil, now: Date = .now, calendar: Calendar = .current) {
+    var gitTokens = 0, dirTokens = 0, unassignedTokens = 0
+    var assignedTokens: Int { sum.tokens - unassignedTokens }
+    var projectAgents = [String: [String: Int]]()
+    var projectCount: Int { gitProjectCount + dirProjectCount }
+    var gitProjectCount = 0, dirProjectCount = 0
+    var projectNames: ProjectNames?
+    var firstAfterPins: String?
+
+    init(rows: [Entry] = [], prices: [String:[Double]] = [:], days: Int = 0, selected: String = "",
+         agent: String = "", group: Int = 0, source: String = "", included: Set<String>? = nil,
+         now: Date = .now, calendar: Calendar = .current, projectScope: ProjectScope = .all,
+         sortByCost: Bool = false, projects: [String: ProjectInfo] = [:],
+         pinnedProjects: [String] = [], aliases: [String: String] = [:]) {
         let end = dayKey(now, calendar: calendar)
         let start = days == 0 ? "" : dayKey(calendar.date(byAdding:.day,value:1-days,to:now)!, calendar: calendar)
         for r in rows where included?.contains(r.app) ?? true {
@@ -97,16 +213,51 @@ struct Report {
             var rate = prices[r.model] ?? prices["*"]
             if r.longContext { rate = rate?.map { $0 * 3 } }
             if r.day == end { currentDay.add(r,rate:rate) }
-            guard agent.isEmpty || agent == r.app else { continue }
+            guard projectScope.includes(r.project), agent.isEmpty || agent == r.app else { continue }
             if r.source == "gcp" && r.day > (lastGCPDay ?? "") { lastGCPDay = r.day }
             daily[r.day,default:Total()].add(r,rate:rate)
             guard selected.isEmpty ? (r.day >= start && r.day <= end) : r.day == selected else { continue }
             if r.source == "gcp" { gcpTokens += value }
             sum.add(r,rate:rate)
-            let name = names[r.app] ?? r.app
-            let title = group == 0 ? name : group == 1 ? r.model : name + " · " + (r.session.isEmpty ? "历史汇总" : String(r.session.prefix(10)))
-            groups[title,default:Total()].add(r,rate:rate)
+            let first = projectAgents[r.project] == nil
+            if r.project.isEmpty {
+                unassignedTokens += value
+            } else if projects[r.project]?.kind == "git" {
+                gitTokens += value
+                if first { gitProjectCount += 1 }
+            } else {
+                dirTokens += value
+                if first { dirProjectCount += 1 }
+            }
+            projectAgents[r.project, default: [:]][r.app, default: 0] += value
+            let key: String
+            switch group {
+            case 1: key = r.model
+            case 2: key = r.app + "\t" + r.session.prefix(10)
+            case 3: key = r.project
+            default: key = r.app
+            }
+            groups[key, default: Total()].add(r, rate: rate)
         }
-        ranking = groups.keys.sorted { groups[$0]!.tokens > groups[$1]!.tokens }
+        var pins = [String: Int]()
+        if group == 3 {
+            projectNames = ProjectNames(projects: projects, aliases: aliases)
+            for (index, pid) in pinnedProjects.enumerated() where !pid.isEmpty && groups[pid] != nil && pins[pid] == nil {
+                pins[pid] = index
+            }
+        }
+        ranking = groups.sorted { lhs, rhs in
+            if group == 3 {
+                if lhs.key.isEmpty != rhs.key.isEmpty { return rhs.key.isEmpty }
+                let left = pins[lhs.key] ?? Int.max, right = pins[rhs.key] ?? Int.max
+                if left != right { return left < right }
+            }
+            let a = lhs.value, b = rhs.value
+            if sortByCost && abs(a.cost - b.cost) > 1e-12 { return a.cost > b.cost }
+            if a.tokens != b.tokens { return a.tokens > b.tokens }
+            if !sortByCost && a.cost != b.cost { return a.cost > b.cost }
+            return lhs.key < rhs.key
+        }.map(\.key)
+        if !pins.isEmpty && pins.count < projectCount { firstAfterPins = ranking[pins.count] }
     }
 }
