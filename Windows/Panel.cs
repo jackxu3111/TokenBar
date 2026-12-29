@@ -190,6 +190,15 @@ namespace TokenBar
             for (int i = 0; i < 4; i++)
             {
                 TextAt(p, new[] { "Token 总量", "API 估值", "用量记录", "缓存命中率" }[i], pos[i], 148, 110, 12, Muted);
+                if (i == 1 && t.FallbackTokens > 0)
+                {
+                    int pct = t.Cost > 0 ? (int)Math.Round(t.FallbackCost / t.Cost * 100) : 0;
+                    string fbText = t.Cost > 0 ? (pct == 0 && t.FallbackCost > 0 ? "统一价 <1%" : "统一价占 " + pct + "%") : "统一价 " + Count(t.FallbackTokens);
+                    var fbLabel = TextAt(p, fbText, 208, 149, 96, 10, Blue, false, TextAlignment.Right);
+                    fbLabel.Cursor = Cursors.Hand;
+                    fbLabel.ToolTip = "其中 " + Money(t.FallbackCost) + "（" + Count(t.FallbackTokens) + " Token）按统一价估算 · 点击筛选无单独价格的模型";
+                    fbLabel.MouseLeftButtonUp += (s, e) => { missing = true; page = "prices"; Render(); };
+                }
                 var label = TextAt(p, values[i], pos[i], 166, pos[i + 1] - pos[i] - 3, 25 - i * 2, i == 0 ? Blue : Ink, true);
                 label.FontFamily = new FontFamily("Segoe UI"); label.ToolTip = i == 0 ? t.Tokens.ToString("N0") : values[i];
                 if (values[i].Length > 10) label.FontSize = 18;

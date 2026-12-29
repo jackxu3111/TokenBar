@@ -149,6 +149,20 @@ import SwiftUI
         precondition(Store(fx:fx, automatic:false, defaults:defaults).rates["*"] == [4,3,2,1])
         store.save("*", nil)
         precondition(store.rates["*"] == [0.3,1.2,0.006,0])
+        // canonicalModels override priority, explicit zero custom rate, and fallbackTokens/fallbackCost.
+        let variantEntry = try JSONDecoder().decode(Entry.self, from: Data(#"["2025-01-01","codex","var-high","s",1,1000000,0,0,0]"#.utf8))
+        let unpricedEntry = try JSONDecoder().decode(Entry.self, from: Data(#"["2025-01-01","codex","unpriced-high","s",1,1000000,0,0,0]"#.utf8))
+        let canonReport = Report(rows: [variantEntry, unpricedEntry],
+                                 prices: ["var-high": [9, 9, 9, 9], "*": [0.5, 0, 0, 0]],
+                                 overrides: ["var": [2, 0, 0, 0]],
+                                 canonicalModels: ["var-high": "var", "unpriced-high": "unpriced"])
+        precondition(abs(canonReport.sum.cost - 2.5) < 1e-12)
+        precondition(canonReport.sum.fallbackTokens == 1000000 && abs(canonReport.sum.fallbackCost - 0.5) < 1e-12)
+        precondition(canonReport.fallbackModels == ["unpriced-high"])
+        let zeroCustom = resolveRate(for: "var-high", prices: ["var-high": [9,9,9,9], "*": [1,1,1,1]], overrides: ["var-high": [0,0,0,0]])
+        precondition(zeroCustom.source == .custom && zeroCustom.rate == [0,0,0,0])
+        let zeroCostReport = Report(rows: [unpricedEntry], prices: ["*": [0, 0, 0, 0]])
+        precondition(zeroCostReport.sum.cost == 0 && zeroCostReport.sum.fallbackTokens == 1000000)
         store.snapshot = snapshot
         store.overrides = original
         defaults.removeObject(forKey:"rates")

@@ -11,18 +11,35 @@ struct Pricing: View {
         if let base = store.snapshot.aliases[model] {
             return "参考 \(base) 估算。单独设置价格后优先使用自定义价。"
         }
+        if let canonical = store.snapshot.canonicalModels[model], canonical != model {
+            return "归属基础模型 \(canonical)，修改基础模型自定义价会联动生效，也可单独覆盖。"
+        }
         return "同名模型的 Free 和付费版本共用单价。统一单价只用于没有参考价或自定义价格的模型。"
+    }
+
+    private func badge(for source: PriceSource) -> String {
+        switch source {
+        case .custom: "自定义"
+        case .inheritedCustom: "继承"
+        case .reference: "参考价"
+        case .fallback: "统一价"
+        case .missing: "待定价"
+        }
     }
 
     func load(_ key: String) {
         model = key
-        values = (store.rates[key] ?? store.rates["*"])?.map { String($0) } ?? ["","","",""]
+        values = (store.priceResolution(for: key).rate ?? store.rates["*"])?.map { String($0) } ?? ["","","",""]
     }
     var body: some View {
         let usage = store.report.models
-        let rates = store.rates
-        let list = usage.keys.filter { (query.isEmpty || $0.localizedCaseInsensitiveContains(query)) && (!store.missingOnly || rates[$0] == nil) }.sorted { usage[$0]! > usage[$1]! }
+        let list = usage.keys.filter { key in
+            let src = store.priceResolution(for: key).source
+            return (query.isEmpty || key.localizedCaseInsensitiveContains(query)) &&
+                (!store.missingOnly || src == .fallback || src == .missing)
+        }.sorted { usage[$0]! > usage[$1]! }
         let numbers = values.compactMap { Double($0) }.filter { $0.isFinite && $0 >= 0 && $0 < 1e9 }
+        let currentSource = store.priceResolution(for: model).source
         VStack(alignment:.leading,spacing:12) {
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
@@ -44,7 +61,7 @@ struct Pricing: View {
                     }
                 }
                 HStack {
-                    Text(store.overrides[model] != nil ? "已自定义" : store.snapshot.prices[model] != nil ? "参考价" : "未单独定价").foregroundStyle(.secondary)
+                    Text(currentSource == .custom ? "已自定义" : currentSource == .inheritedCustom ? "继承自定义" : currentSource == .reference ? "参考价" : currentSource == .fallback ? "统一价" : "未单独定价").foregroundStyle(.secondary)
                     Spacer()
                     Button("恢复默认") { store.save(model,nil); load(model) }.disabled(store.overrides[model] == nil)
                     Button("保存单价") { store.save(model,numbers); load(model) }.buttonStyle(.borderedProminent).disabled(numbers.count != 4)
@@ -67,12 +84,13 @@ struct Pricing: View {
             ScrollView {
                 LazyVStack(spacing:3) {
                     ForEach(list,id:\.self) { key in
+                        let src = store.priceResolution(for: key).source
                         Button { load(key) } label: {
                             HStack {
                                 Text(key).lineLimit(1)
                                 Spacer()
                                 Text(store.countStyle.tokens(usage[key] ?? 0)).monospacedDigit().padding(.trailing, 6)
-                                Text(store.overrides[key] != nil ? "自定义" : rates[key] != nil ? "参考价" : rates["*"] != nil ? "统一价" : "待定价").font(.caption).foregroundStyle(rates[key] == nil && rates["*"] == nil ? Color.orange : Color.ink).frame(width: 52).padding(.vertical, 3).background(.secondary.opacity(0.09), in: Capsule())
+                                Text(badge(for: src)).font(.caption).foregroundStyle(src == .missing ? Color.orange : Color.ink).frame(width: 52).padding(.vertical, 3).background(.secondary.opacity(0.09), in: Capsule())
                             }.padding(7).background(model == key ? Color.blue.opacity(0.16) : Color.clear,in:.rect(cornerRadius:7)).contentShape(Rectangle())
                         }.buttonStyle(.plain)
                     }

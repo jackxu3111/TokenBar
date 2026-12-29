@@ -253,6 +253,25 @@ namespace TokenBar
             ApplySource("gcp");
             if (!HasGcp() && source != "") ApplySource("");
             if (source != "" || days != 7) return 70;
+            var priceSnap = new Snapshot
+            {
+                today = data.today,
+                rows = new[]
+                {
+                    new object[] { data.today, "codex", "var-high", "s", 1, 1000000, 0, 0, 0, "local", false, "" },
+                    new object[] { data.today, "codex", "unpriced-high", "s", 1, 1000000, 0, 0, 0, "local", false, "" }
+                },
+                prices = new Dictionary<string, double[]> { { "var-high", new[] { 9d, 9d, 9d, 9d } }, { "*", new[] { 0.5, 0, 0, 0 } } },
+                aliases = new Dictionary<string, string>(),
+                canonicalModels = new Dictionary<string, string> { { "var-high", "var" }, { "unpriced-high", "unpriced" } }
+            };
+            var priceCustom = new Dictionary<string, double[]> { { "var", new[] { 2d, 0d, 0d, 0d } } };
+            var pr = new Report(priceSnap, Today, 0, null, null, 0, priceCustom, "", null);
+            if (!Near(pr.Sum.Cost, 2.5) || pr.Sum.FallbackTokens != 1000000 || !Near(pr.Sum.FallbackCost, 0.5)) return 71;
+            PriceSource ps;
+            priceCustom["var-high"] = new[] { 0d, 0d, 0d, 0d };
+            var zeroRate = Snapshot.ResolveRate(priceSnap, priceCustom, "var-high", out ps);
+            if (ps != PriceSource.Custom || zeroRate[0] != 0) return 72;
             prefs.projectLabels = false;
             memoryLabels.Clear();
             memoryLabels[pGit] = new ProjectInfo { name = "MemoryOnly", kind = "git", code = "0123" };

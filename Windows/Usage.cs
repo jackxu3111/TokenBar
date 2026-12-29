@@ -17,6 +17,8 @@ namespace TokenBar
         public string code { get; set; }
     }
 
+    public enum PriceSource { Custom, InheritedCustom, Reference, Fallback, Missing }
+
     public sealed class Snapshot
     {
         public string[] detected { get; set; }
@@ -25,8 +27,51 @@ namespace TokenBar
         public object[][] rows { get; set; }
         public Dictionary<string, double[]> prices { get; set; }
         public Dictionary<string, string> aliases { get; set; }
+        public Dictionary<string, string> canonicalModels { get; set; }
         public string[] warnings { get; set; }
         public Dictionary<string, ProjectInfo> projects { get; set; }
+
+        public static double[] ResolveRate(Snapshot snap, Dictionary<string, double[]> custom, string model, out PriceSource source)
+        {
+            double[] rate;
+            if (custom != null && custom.TryGetValue(model, out rate))
+            {
+                source = PriceSource.Custom;
+                return rate;
+            }
+            string canonical = null;
+            if (snap != null && snap.canonicalModels != null) snap.canonicalModels.TryGetValue(model, out canonical);
+            string alias = null;
+            if (snap != null && snap.aliases != null) snap.aliases.TryGetValue(model, out alias);
+            string target = canonical ?? alias;
+            if (custom != null && !String.IsNullOrEmpty(target) && target != model && target != "*" && custom.TryGetValue(target, out rate))
+            {
+                source = PriceSource.InheritedCustom;
+                return rate;
+            }
+            if (custom != null && !String.IsNullOrEmpty(alias) && alias != model && alias != "*" && alias != target && custom.TryGetValue(alias, out rate))
+            {
+                source = PriceSource.InheritedCustom;
+                return rate;
+            }
+            if (snap != null && snap.prices != null && snap.prices.TryGetValue(model, out rate))
+            {
+                source = PriceSource.Reference;
+                return rate;
+            }
+            if (custom != null && custom.TryGetValue("*", out rate))
+            {
+                source = PriceSource.Fallback;
+                return rate;
+            }
+            if (snap != null && snap.prices != null && snap.prices.TryGetValue("*", out rate))
+            {
+                source = PriceSource.Fallback;
+                return rate;
+            }
+            source = PriceSource.Missing;
+            return null;
+        }
 
         public static string NormalizeProjectId(object raw)
         {
@@ -121,9 +166,9 @@ namespace TokenBar
 
     public sealed class Total
     {
-        public long Tokens, Records, Cached, Input;
-        public double Cost;
-        public void Add(object[] row, double[] prices)
+        public long Tokens, Records, Cached, Input, FallbackTokens;
+        public double Cost, FallbackCost;
+        public void Add(object[] row, double[] prices, PriceSource source = PriceSource.Reference)
         {
             Records += Convert.ToInt64(row[4]);
             for (int i = 0; i < 4; i++)
@@ -132,7 +177,16 @@ namespace TokenBar
                 Tokens += n;
                 if (i != 1) Input += n;
                 if (i == 2) Cached += n;
-                Cost += n * prices[i] / 1000000.0;
+                if (prices != null)
+                {
+                    double delta = n * prices[i] / 1000000.0;
+                    Cost += delta;
+                    if (source == PriceSource.Fallback)
+                    {
+                        FallbackTokens += n;
+                        FallbackCost += delta;
+                    }
+                }
             }
         }
     }
@@ -158,7 +212,7 @@ namespace TokenBar
             foreach (var row in snap.rows)
             {
                 var day = DateTime.ParseExact((string)row[0], "yyyy-MM-dd", CultureInfo.InvariantCulture);
-                string model = (string)row[2], app = (string)row[1], target;
+                string model = (string)row[2], app = (string)row[1];
                 if (included != null && !included.Contains(app)) continue;
                 long volume = 0;
                 for (int i = 5; i <= 8; i++) volume += Convert.ToInt64(row[i]);
@@ -166,24 +220,20 @@ namespace TokenBar
                 Models[model] += volume;
                 string origin = row.Length > 9 && row[9] != null ? row[9].ToString() : "local";
                 if (!String.IsNullOrEmpty(source) && origin != source) continue;
-                double[] rates;
-                if (custom == null) rates = snap.prices.TryGetValue(model, out var pr) ? pr : snap.prices["*"];
-                else if (!custom.TryGetValue(model, out rates) &&
-                    !(snap.aliases != null && snap.aliases.TryGetValue(model, out target) && custom.TryGetValue(target, out rates)) &&
-                    !snap.prices.TryGetValue(model, out rates) && !custom.TryGetValue("*", out rates))
-                    rates = snap.prices["*"];
-                if (day == today) Today.Add(row, rates);
+                PriceSource priceSource;
+                double[] rates = Snapshot.ResolveRate(snap, custom, model, out priceSource);
+                if (day == today) Today.Add(row, rates, priceSource);
 
                 string pid = Snapshot.NormalizeProjectId(row.Length > 11 ? row[11] : null);
                 if (projectScope != null && pid != projectScope) continue;
                 if (agent != null && app != agent) continue;
                 if (origin == "gcp" && (!LastGcp.HasValue || day > LastGcp.Value)) LastGcp = day;
                 if (!Daily.ContainsKey(day)) Daily[day] = new Total();
-                Daily[day].Add(row, rates);
+                Daily[day].Add(row, rates, priceSource);
 
                 if (selected.HasValue ? day != selected.Value :
                     day > today || (days > 0 && day <= today.AddDays(-days))) continue;
-                Sum.Add(row, rates);
+                Sum.Add(row, rates, priceSource);
                 if (origin == "gcp") GcpTokens += volume;
 
                 if (pid == "") UnassignedTokens += volume;
@@ -204,7 +254,7 @@ namespace TokenBar
                     group == 2 ? app + "\t" + (session.Length == 0 ? "" : session.Substring(0, Math.Min(10, session.Length))) :
                     pid;
                 if (!Groups.ContainsKey(key)) Groups[key] = new Total();
-                Groups[key].Add(row, rates);
+                Groups[key].Add(row, rates, priceSource);
             }
             AssignedTokens = Sum.Tokens - UnassignedTokens;
             ProjectCount = projects.Count;

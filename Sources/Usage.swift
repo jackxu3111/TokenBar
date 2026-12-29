@@ -114,10 +114,11 @@ struct Snapshot: Decodable, Sendable {
     let aliases: [String:String]
     let detected: Set<String>
     var projects: [String: ProjectInfo] = [:]
+    var canonicalModels: [String: String] = [:]
 }
 
 extension Snapshot {
-    private enum CodingKeys: CodingKey { case rows, prices, warnings, aliases, detected, projects }
+    private enum CodingKeys: CodingKey { case rows, prices, warnings, aliases, detected, projects, canonicalModels }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -128,20 +129,45 @@ extension Snapshot {
         detected = try c.decode(Set<String>.self, forKey: .detected)
         let labels = try c.decodeIfPresent([String: ProjectInfo].self, forKey: .projects) ?? [:]
         projects = labels.filter { !normalizeProjectID($0.key).isEmpty }
+        canonicalModels = try c.decodeIfPresent([String: String].self, forKey: .canonicalModels) ?? [:]
     }
 }
 
+enum PriceSource: Equatable, Sendable {
+    case custom, inheritedCustom, reference, fallback, missing
+}
+
+func resolveRate(for model: String, prices: [String: [Double]], overrides: [String: [Double]] = [:],
+                 aliases: [String: String] = [:], canonicalModels: [String: String] = [:]) -> (rate: [Double]?, source: PriceSource) {
+    if let custom = overrides[model] { return (custom, .custom) }
+    let canonical = canonicalModels[model] ?? aliases[model]
+    if let target = canonical, target != model, target != "*", let inherited = overrides[target] {
+        return (inherited, .inheritedCustom)
+    }
+    if let alias = aliases[model], alias != model, alias != "*", alias != canonical, let inherited = overrides[alias] {
+        return (inherited, .inheritedCustom)
+    }
+    if let ref = prices[model] { return (ref, .reference) }
+    if let star = overrides["*"] ?? prices["*"] { return (star, .fallback) }
+    return (nil, .missing)
+}
+
 struct Total {
-    var tokens = 0, requests = 0, cached = 0, input = 0, unknown = 0
-    var cost = 0.0
-    mutating func add(_ row: Entry, rate: [Double]?) {
+    var tokens = 0, requests = 0, cached = 0, input = 0, unknown = 0, fallbackTokens = 0
+    var cost = 0.0, fallbackCost = 0.0
+    mutating func add(_ row: Entry, rate: [Double]?, source: PriceSource = .reference) {
         let amount = row.tokens.reduce(0,+)
         tokens += amount
         requests += row.count
         cached += row.tokens[2]
         input += amount - row.tokens[1]
         if let rate {
-            cost += zip(row.tokens,rate).reduce(0.0) { $0 + Double($1.0) * $1.1 } / 1e6
+            let delta = zip(row.tokens,rate).reduce(0.0) { $0 + Double($1.0) * $1.1 } / 1e6
+            cost += delta
+            if source == .fallback {
+                fallbackTokens += amount
+                fallbackCost += delta
+            }
         } else { unknown += amount }
     }
     var money: String { cost.formatted(.currency(code:"USD").locale(Locale(identifier:"en_US"))) }
@@ -198,26 +224,30 @@ struct Report {
     var gitProjectCount = 0, dirProjectCount = 0
     var projectNames: ProjectNames?
     var firstAfterPins: String?
+    var fallbackModels = Set<String>()
 
     init(rows: [Entry] = [], prices: [String:[Double]] = [:], days: Int = 0, selected: String = "",
          agent: String = "", group: Int = 0, source: String = "", included: Set<String>? = nil,
          now: Date = .now, calendar: Calendar = .current, projectScope: ProjectScope = .all,
          sortByCost: Bool = false, projects: [String: ProjectInfo] = [:],
-         pinnedProjects: [String] = [], aliases: [String: String] = [:]) {
+         pinnedProjects: [String] = [], aliases: [String: String] = [:],
+         overrides: [String: [Double]] = [:], canonicalModels: [String: String] = [:]) {
         let end = dayKey(now, calendar: calendar)
         let start = days == 0 ? "" : dayKey(calendar.date(byAdding:.day,value:1-days,to:now)!, calendar: calendar)
         for r in rows where included?.contains(r.app) ?? true {
             let value = r.tokens.reduce(0,+)
             models[r.model,default:0] += value
             guard source.isEmpty || source == r.source else { continue }
-            let rate = prices[r.model] ?? prices["*"]
-            if r.day == end { currentDay.add(r,rate:rate) }
+            let (rate, priceSource) = resolveRate(for: r.model, prices: prices, overrides: overrides,
+                                                  aliases: aliases, canonicalModels: canonicalModels)
+            if r.day == end { currentDay.add(r, rate: rate, source: priceSource) }
             guard projectScope.includes(r.project), agent.isEmpty || agent == r.app else { continue }
             if r.source == "gcp" && r.day > (lastGCPDay ?? "") { lastGCPDay = r.day }
-            daily[r.day,default:Total()].add(r,rate:rate)
+            daily[r.day, default: Total()].add(r, rate: rate, source: priceSource)
             guard selected.isEmpty ? (r.day >= start && r.day <= end) : r.day == selected else { continue }
             if r.source == "gcp" { gcpTokens += value }
-            sum.add(r,rate:rate)
+            sum.add(r, rate: rate, source: priceSource)
+            if priceSource == .fallback { fallbackModels.insert(r.model) }
             let first = projectAgents[r.project] == nil
             if r.project.isEmpty {
                 unassignedTokens += value
@@ -236,7 +266,7 @@ struct Report {
             case 3: key = r.project
             default: key = r.app
             }
-            groups[key, default: Total()].add(r, rate: rate)
+            groups[key, default: Total()].add(r, rate: rate, source: priceSource)
         }
         var pins = [String: Int]()
         if group == 3 {

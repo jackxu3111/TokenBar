@@ -15,11 +15,15 @@ namespace TokenBar
         string FxText() => prefs.fx > 0 ? $"$1 = ¥{prefs.fx:F4} · {prefs.fxDate}" : "汇率不可用 · 暂显美元";
         double[] Rate(string key)
         {
-            if (custom.TryGetValue(key, out var v)) return v;
-            if (data.aliases.TryGetValue(key, out var target) && custom.TryGetValue(target, out v)) return v;
-            if (data.prices.TryGetValue(key, out v)) return v;
-            return key == "*" ? new[] { 0.3, 1.2, 0.006, 0 } : Rate("*");
+            PriceSource src;
+            var r = Snapshot.ResolveRate(data, custom, key, out src);
+            return r ?? new[] { 0.3, 1.2, 0.006, 0 };
         }
+        static string Badge(PriceSource src) =>
+            src == PriceSource.Custom ? "自定义" :
+            src == PriceSource.InheritedCustom ? "继承" :
+            src == PriceSource.Reference ? "参考价" :
+            src == PriceSource.Fallback ? "统一价" : "待定价";
         void Prices(Report r)
         {
             var p = canvas;
@@ -28,7 +32,8 @@ namespace TokenBar
             TextAt(p, prefs.yuan ? FxText() : "保存后重算全部历史", 223, 67, 303, 12, Muted, false, TextAlignment.Right);
             TextAt(p, priceKey == "*" ? "未匹配模型的统一单价" : priceKey, 32, 94, 495, 16, Ink, true);
             var fields = new TextBox[4];
-            var current = Rate(priceKey);
+            PriceSource currentSource;
+            var current = Snapshot.ResolveRate(data, custom, priceKey, out currentSource) ?? new[] { 0.3, 1.2, 0.006, 0 };
             for (int i = 0; i < 4; i++)
             {
                 int x = 32 + 126 * i;
@@ -45,7 +50,11 @@ namespace TokenBar
                     edit.TextChanged += (s, e) => label.Text = Parse(edit.Text, out var n) ? Money(n, true) : "—";
                 }
             }
-            var status = TextAt(p, custom.ContainsKey(priceKey) ? "已自定义" : data.prices.ContainsKey(priceKey) ? "参考价" : "统一价", 32, 209, 240, 12, Muted);
+            string statusText = currentSource == PriceSource.Custom ? "已自定义" :
+                currentSource == PriceSource.InheritedCustom ? "继承自定义" :
+                currentSource == PriceSource.Reference ? "参考价" :
+                currentSource == PriceSource.Fallback ? "统一价" : "未单独定价";
+            var status = TextAt(p, statusText, 32, 209, 240, 12, Muted);
             Chip(p, "恢复默认", 314, 204, 100, () => { custom.Remove(priceKey); Save(true); Render(); });
             Chip(p, "保存单价", 425, 204, 100, () =>
             {
@@ -53,7 +62,13 @@ namespace TokenBar
                 for (int i = 0; i < 4; i++) if (!Parse(fields[i].Text, out values[i])) { status.Text = "请输入有效的非负单价"; return; }
                 custom[priceKey] = values; Save(true); Render();
             }, true);
-            string note = data.aliases.TryGetValue(priceKey, out var alias) ? "参考 " + alias + " 估算，可单独覆盖。" : "Free 版本按模型参考价计算，统一价仅用于无单独价格的模型。";
+            string alias = null, canonical = null;
+            if (data.aliases != null) data.aliases.TryGetValue(priceKey, out alias);
+            if (data.canonicalModels != null) data.canonicalModels.TryGetValue(priceKey, out canonical);
+            string note = priceKey == "*" ? "统一单价仅用于没有参考价或自定义价格的模型。" :
+                !String.IsNullOrEmpty(alias) ? "参考 " + alias + " 估算，可单独覆盖。" :
+                !String.IsNullOrEmpty(canonical) && canonical != priceKey ? "归属基础模型 " + canonical + "，修改基础模型自定义价会联动生效。" :
+                "Free 版本按模型参考价计算，统一价仅用于无单独价格的模型。";
             TextAt(p, note, 32, 246, 493, 12, Muted);
             TextAt(p, "模型列表", 19, 299, 144, 14, Ink, true);
             TextAt(p, "按累计 Token 排序", 338, 299, 202, 12, Muted, false, TextAlignment.Right);
@@ -67,12 +82,14 @@ namespace TokenBar
                 foreach (var pair in r.Models.OrderByDescending(k => k.Value))
                 {
                     string k = pair.Key;
-                    bool direct = data.prices.ContainsKey(k) || custom.ContainsKey(k);
-                    if (k.IndexOf(query, StringComparison.OrdinalIgnoreCase) < 0 || (missing && direct)) continue;
+                    PriceSource src;
+                    Snapshot.ResolveRate(data, custom, k, out src);
+                    bool unpriced = src == PriceSource.Fallback || src == PriceSource.Missing;
+                    if (k.IndexOf(query, StringComparison.OrdinalIgnoreCase) < 0 || (missing && !unpriced)) continue;
                     var row = new Canvas { Height = 32, Cursor = Cursors.Hand, Background = k == priceKey ? Hover : Brushes.Transparent };
                     TextAt(row, k, 6, 6, 320, 12).ToolTip = k;
                     TextAt(row, Count(pair.Value), 335, 6, 92, 12, Ink, false, TextAlignment.Right);
-                    TextAt(row, custom.ContainsKey(k) ? "自定义" : direct ? "参考价" : "统一价", 449, 6, 62, 12, Blue);
+                    TextAt(row, Badge(src), 449, 6, 62, 12, src == PriceSource.Missing ? Brushes.DarkOrange : Blue);
                     row.MouseLeftButtonUp += (s, e) => { priceKey = k; Render(); };
                     list.Children.Add(row);
                 }

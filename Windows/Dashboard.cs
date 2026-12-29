@@ -55,6 +55,7 @@ namespace TokenBar
             detected = new string[0],
             prices = new Dictionary<string, double[]>(),
             aliases = new Dictionary<string, string>(),
+            canonicalModels = new Dictionary<string, string>(),
             warnings = new string[0],
             projects = new Dictionary<string, ProjectInfo>(),
             today = DateTime.Today.ToString("yyyy-MM-dd")

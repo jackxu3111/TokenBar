@@ -734,7 +734,7 @@ class ProjectTest(unittest.TestCase):
         self.chat('sid',[('m', self.work/'演示')])
         bundle = self.home/'app'
         bundle.mkdir()
-        for name in ('collect.py','projects.py'):
+        for name in ('collect.py','projects.py','builtin_prices.json'):
             shutil.copy(Path(c.__file__).with_name(name),bundle/name)
         def run(*args):
             data = subprocess.check_output([sys.executable,'-IB',str(bundle/'collect.py'),*args],cwd='/tmp')
@@ -743,6 +743,12 @@ class ProjectTest(unittest.TestCase):
             self.assertEqual(snap['rows'][0][4:9],[1,1,0,0,0])
             return snap
         self.assertTrue(run('UTC')['projects'])
+        self.chat('sonnet',[('m2', self.work/'演示')])
+        p_sonnet = self.home / '.claude/projects/demo/sonnet.jsonl'
+        p_sonnet.write_text(p_sonnet.read_text(encoding='utf-8').replace('"demo"', '"claude-sonnet-4-6"'), encoding='utf-8')
+        snap_bi = json.loads(subprocess.check_output([sys.executable, '-IB', str(bundle / 'collect.py'), 'UTC'], cwd='/tmp'))
+        self.assertEqual(snap_bi['prices']['claude-sonnet-4-6'], [3.0, 15.0, 0.3, 3.75])
+        p_sonnet.unlink()
         for args in [('--no-project-labels',),('local','--no-project-labels')]:
             self.assertTrue(run(*args)['projects'])
             db = self.home/'Library/Application Support/TokenBar/usage.sqlite'
@@ -1063,3 +1069,75 @@ class CodexAndScanStateTest(unittest.TestCase):
         with closing(sqlite3.connect(self.ledger)) as db:
             self.assertEqual([r[1] for r in db.execute('pragma table_info(tail)')], 'id t app model sid i o r w'.split())
             self.assertEqual([r[1] for r in db.execute('pragma table_info(scanned)')], 'id modified'.split())
+
+
+class BuiltinPricingTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+        self.cache = self.home / 'cache'
+        self.cc = self.home / 'cc.db'
+        self.oc = self.home / 'oc.db'
+        ctx = patch.multiple(c, HOME=self.home, ROOT=self.cache, CC=self.cc, OC=self.oc, warnings=set())
+        ctx.start()
+        self.addCleanup(ctx.stop)
+        env = patch.dict(os.environ, HOME=str(self.home), TOKENBAR_AGY_DIR='', TOKENBAR_ARCHIVE_INDEX='')
+        env.start()
+        self.addCleanup(env.stop)
+
+    def test_builtin_prices_without_cc_switch(self):
+        models, aliases = c.load_builtin_prices(set())
+        rates, hit_aliases, canonical = c.resolve_pricing(
+            ['claude-opus-5-5', 'claude-sonnet-4-6', 'gpt-5.6-luna', 'gemini-3.1-pro', 'claude-opus-4-6-thinking', 'mystery-high'],
+            {}, models, aliases
+        )
+        self.assertEqual(rates['claude-opus-5-5'], [4.0, 20.0, 0.2, 5.0])
+        self.assertEqual(rates['claude-sonnet-4-6'], [3.0, 15.0, 0.3, 3.75])
+        self.assertEqual(rates['gpt-5.6-luna'], [0.2, 1.2, 0.02, 0.0])
+        self.assertEqual(rates['gemini-3.1-pro'], [2.0, 12.0, 0.2, 0.0])
+        self.assertNotIn('claude-opus-5-5', hit_aliases)
+        self.assertEqual(hit_aliases['claude-opus-4-6-thinking'], 'claude-opus-4-6')
+        self.assertEqual(canonical['claude-opus-4-6-thinking'], 'claude-opus-4-6')
+        self.assertEqual(canonical['mystery-high'], 'mystery')
+        self.assertNotIn('mystery-high', rates)
+
+    def test_source_priority_and_corrupt_cc_pricing(self):
+        bi_models = {'claude-opus-4-6': [5, 25, 0.5, 6.25], 'claude-opus-4-6-thinking': [9, 9, 9, 9], 'gpt-5.4': [2.5, 15, 0.25, 0]}
+        cc_prices = {'claude-opus-4-6': [6, 30, 0.6, 7.5], 'gpt-5.4': [0, 0, 0, 0]}
+        rates, hit_aliases, canonical = c.resolve_pricing(
+            ['claude-opus-4-6-thinking', 'gpt-5.4'], cc_prices, bi_models, {}
+        )
+        # CC base price must beat builtin variant; all-zero CC row must fall back to builtin.
+        self.assertEqual(rates['claude-opus-4-6-thinking'], [6.0, 30.0, 0.6, 7.5])
+        self.assertEqual(hit_aliases['claude-opus-4-6-thinking'], 'claude-opus-4-6')
+        self.assertEqual(canonical['claude-opus-4-6-thinking'], 'claude-opus-4-6')
+        self.assertEqual(rates['gpt-5.4'], [2.5, 15.0, 0.25, 0.0])
+
+        # Corrupt / NULL row in CC model_pricing must warn without dropping valid prices or history rows.
+        with closing(sqlite3.connect(self.cc)) as db, db:
+            db.execute('create table proxy_request_logs(request_id,session_id,created_at,app_type,model,input_token_semantics,input_tokens,output_tokens,cache_read_tokens,cache_creation_tokens)')
+            db.execute('create table usage_daily_rollups(date,request_count,app_type,model,input_token_semantics,input_tokens,output_tokens,cache_read_tokens,cache_creation_tokens)')
+            db.execute('create table model_pricing(model_id,display_name,input_cost_per_million,output_cost_per_million,cache_read_cost_per_million,cache_creation_cost_per_million)')
+            db.execute("insert into usage_daily_rollups values('2026-12-29',1,'claude','claude-sonnet-4-6',0,100,20,0,0)")
+            db.execute("insert into model_pricing values('good-model','Good','1','2','0.1','0')")
+            db.execute("insert into model_pricing values('bad-null','Bad',NULL,'2','0','0')")
+            db.execute("insert into model_pricing values('bad-nan','Bad','nan','2','0','0')")
+            db.execute("insert into model_pricing values('zero-model','Zero','0','0','0','0')")
+        w = set()
+        rows, _, loaded_prices, _ = c.history(warnings_set=w)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(loaded_prices, {'good-model': [1.0, 2.0, 0.1, 0.0]})
+        self.assertIn('CC Switch 部分价格异常', w)
+
+    def test_missing_builtin_prices_degrades_safely(self):
+        warn = set()
+        real_read = Path.read_text
+        def fail_builtin(self_p, *args, **kwargs):
+            if self_p.name == 'builtin_prices.json':
+                raise OSError('missing')
+            return real_read(self_p, *args, **kwargs)
+        with patch.object(Path, 'read_text', fail_builtin):
+            models, aliases = c.load_builtin_prices(warn)
+        self.assertEqual((models, aliases), ({}, {}))
+        self.assertIn('内置价格表不可用', warn)

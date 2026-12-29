@@ -7,6 +7,7 @@ import datetime as dt
 import hashlib
 import importlib.util
 import json
+import math
 import ntpath
 import os
 from pathlib import Path
@@ -56,11 +57,66 @@ def normalize(model):
     return re.sub(r'[-:]free$|@\d+k$', '', name)
 
 
-def history(observe=None):
+def valid_rate(values, allow_zero=False):
+    if not isinstance(values, (list, tuple)) or len(values) != 4:
+        return None
+    nums = []
+    for item in values:
+        if isinstance(item, bool) or item is None:
+            return None
+        try:
+            f = float(item)
+        except (ValueError, TypeError):
+            return None
+        if not math.isfinite(f) or f < 0 or f >= 1e9:
+            return None
+        nums.append(f)
+    if not allow_zero and not any(nums):
+        return None
+    return nums
+
+
+def read_cc_prices(db, warn):
+    prices = {}
+    try:
+        cols = [r[1] for r in db.execute('pragma table_info(model_pricing)')]
+        required = {'model_id', 'input_cost_per_million', 'output_cost_per_million',
+                    'cache_read_cost_per_million', 'cache_creation_cost_per_million'}
+        if required.issubset(cols):
+            query = ('select model_id, input_cost_per_million, output_cost_per_million, '
+                     'cache_read_cost_per_million, cache_creation_cost_per_million from model_pricing')
+        elif len(cols) >= 6:
+            quoted = [c.replace('"', '""') for c in (cols[0], cols[2], cols[3], cols[4], cols[5])]
+            query = f'select "{quoted[0]}", "{quoted[1]}", "{quoted[2]}", "{quoted[3]}", "{quoted[4]}" from model_pricing'
+        else:
+            warn.add('CC Switch 价格不可用')
+            return {}
+        rows = db.execute(query).fetchall()
+    except sqlite3.Error:
+        warn.add('CC Switch 价格不可用')
+        return {}
+    bad = 0
+    for key, *values in rows:
+        if not isinstance(key, str) or not key.strip():
+            bad += 1
+            continue
+        rate = valid_rate(values, allow_zero=True)
+        if rate is None:
+            bad += 1
+            continue
+        if any(rate):
+            prices[key.strip().lower()] = rate
+    if bad:
+        warn.add('CC Switch 部分价格异常')
+    return prices
+
+
+def history(observe=None, warnings_set=None):
+    warn = warnings if warnings_set is None else warnings_set
     # Keep daily rollups and unexpired rows from the same SQLite snapshot.
     with closing(readonly(CC)) as db:
         db.execute('begin')
-        prices = {k.lower(): list(map(float, v)) for k, _, *v in db.execute('select * from model_pricing')}
+        prices = read_cc_prices(db, warn)
         cut = dict(db.execute('select app_type,max(created_at) from proxy_request_logs group by 1'))
         for app,day in db.execute("select app_type,max(date) from usage_daily_rollups group by 1"):
             end = dt.datetime.fromisoformat(day) + dt.timedelta(days=1)
@@ -752,17 +808,114 @@ def price_candidates(name):
         yield name
 
 
-def resolve_prices(models, prices):
-    rates, aliases = {}, {}
-    for model in set(models):
-        if any(prices.get(model, [])):
-            rates[model] = prices[model]
-        else:
-            for base in price_candidates(model):
-                if any(prices.get(base, [])):
-                    rates[model] = prices[base]
-                    aliases[model] = base
+def load_builtin_prices(warnings_set=None):
+    warn = warnings if warnings_set is None else warnings_set
+    path = Path(__file__).resolve().with_name('builtin_prices.json')
+    try:
+        raw = json.loads(path.read_text(encoding='utf-8'))
+        if not isinstance(raw, dict) or not isinstance(raw.get('models'), dict):
+            raise ValueError('invalid builtin_prices.json')
+        models = {}
+        for k, v in raw['models'].items():
+            if not isinstance(k, str) or not k.strip() or k.strip() == '*':
+                continue
+            rate = valid_rate(v, allow_zero=False)
+            if rate is not None:
+                models[k.strip().lower()] = rate
+        raw_aliases = raw.get('aliases') or {}
+        if not isinstance(raw_aliases, dict):
+            raise ValueError('invalid aliases')
+        aliases = {}
+        for k, v in raw_aliases.items():
+            if not isinstance(k, str) or not isinstance(v, str):
+                continue
+            ks, vs = k.strip().lower(), v.strip().lower()
+            if not ks or not vs or ks == '*' or vs == '*' or ks == vs:
+                continue
+            aliases[ks] = vs
+        # Break any cycles defensively.
+        clean_aliases = {}
+        for k, target in aliases.items():
+            seen = {k}
+            cur = target
+            cycle = False
+            while cur in aliases:
+                if cur in seen:
+                    cycle = True
                     break
+                seen.add(cur)
+                cur = aliases[cur]
+            if not cycle:
+                clean_aliases[k] = target
+        return models, clean_aliases
+    except (OSError, ValueError, TypeError, AttributeError):
+        warn.add('内置价格表不可用')
+        return {}, {}
+
+
+def canonical_model(name):
+    cands = []
+    for base in price_candidates(name):
+        if base and base != '*' and base not in cands:
+            cands.append(base)
+    if cands and cands[-1] != name:
+        return cands[-1]
+    return None
+
+
+def resolve_pricing(models, prices, builtin=None, builtin_aliases=None):
+    cc = {}
+    for k, v in (prices or {}).items():
+        if isinstance(k, str):
+            rate = valid_rate(v, allow_zero=False)
+            if rate is not None:
+                cc[k.lower()] = rate
+    bi = {}
+    for k, v in (builtin or {}).items():
+        if isinstance(k, str):
+            rate = valid_rate(v, allow_zero=False)
+            if rate is not None:
+                bi[k.lower()] = rate
+    b_aliases = builtin_aliases or {}
+
+    def lookup_in(table, model):
+        if model in table:
+            return table[model], None
+        ordered = []
+        for cand in price_candidates(model):
+            if cand and cand != '*' and cand != model and cand not in ordered:
+                ordered.append(cand)
+        extra = []
+        if model in b_aliases:
+            extra.append(b_aliases[model])
+        for cand in ordered:
+            if cand in b_aliases:
+                extra.append(b_aliases[cand])
+        for cand in extra:
+            if cand and cand != '*' and cand != model and cand not in ordered:
+                ordered.append(cand)
+        for cand in ordered:
+            if cand in table:
+                return table[cand], cand
+        return None, None
+
+    rates, aliases, canonical = {}, {}, {}
+    for model in set(models):
+        canon = canonical_model(model)
+        if canon:
+            canonical[model] = canon
+        rate, hit = lookup_in(cc, model)
+        if rate is None:
+            rate, hit = lookup_in(bi, model)
+        if rate is not None:
+            rates[model] = rate
+            if hit is not None and hit != model:
+                aliases[model] = hit
+    return rates, aliases, canonical
+
+
+def resolve_prices(models, prices):
+    rates, aliases, _ = resolve_pricing(models, prices, builtin={}, builtin_aliases={})
     return rates, aliases
 
 
@@ -848,7 +1001,7 @@ def snapshot(db, zone, labels):
     after = before
     if CC.exists():
         try:
-            current = history(observe)
+            current = history(observe, warnings_set=run_warnings)
             if (sum(r[4] for r in current[0]) >= sum(r[4] for r in rows)
                     and all(current[1].get(app, 0) >= limit for app, limit in cut.items())):
                 rows,cut,prices,seen = current
@@ -914,13 +1067,14 @@ def snapshot(db, zone, labels):
             db.execute('release attribution')
         if meta is None:
             rows = [[*r[:9],r[9] if len(r)>9 else 'local',False,''] for r in rows]
-    rates,aliases=resolve_prices((r[2] for r in rows), prices)
+    builtin_models, builtin_aliases = load_builtin_prices(run_warnings)
+    rates, aliases, canonical = resolve_pricing((r[2] for r in rows), prices, builtin_models, builtin_aliases)
     # Keep fallback separate so unmatched models remain identifiable in Pricing.
     rates['*'] = DEFAULT_RATE
     now = dt.datetime.now(zone)
     print(json.dumps(dict(clock=now.strftime("%H:%M:%S"), today=now.date().isoformat(),
                           rows=rows, projects=catalog, detected=detected, prices=rates, aliases=aliases,
-                          warnings=sorted(run_warnings))))
+                          canonicalModels=canonical, warnings=sorted(run_warnings))))
 
 
 if __name__=='__main__':

@@ -47,8 +47,23 @@ struct Dashboard: View {
                 HStack(alignment: .bottom, spacing: 12) {
                     Metric(label: "Token 总量", value: store.countStyle.tokens(total.tokens), size: 27)
                         .foregroundStyle(Color.ink).help(total.tokens.formatted())
-                    Metric(label: "API 估值", value: total.tokens > 0 && total.tokens == total.unknown ? "待定价" : store.fx.money(total.cost), size: 22)
-                        .frame(width: 145)
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 4) {
+                            Text("API 估值").foregroundStyle(Color.secondary).font(.callout)
+                            if total.fallbackTokens > 0 {
+                                let pct = total.cost > 0 ? Int((total.fallbackCost / total.cost * 100).rounded()) : 0
+                                let tag = total.cost > 0
+                                    ? (pct == 0 && total.fallbackCost > 0 ? "统一价 <1%" : "统一价占 \(pct)%")
+                                    : "统一价 \(store.countStyle.tokens(total.fallbackTokens))"
+                                Button(tag) { store.openPricing(missing: true) }
+                                    .buttonStyle(.plain).font(.caption2).foregroundStyle(Color.ink).lineLimit(1)
+                                    .help("其中 \(store.fx.money(total.fallbackCost))（\(store.countStyle.tokens(total.fallbackTokens)) Token）按统一价估算 · 点击筛选无单独价格的模型")
+                            }
+                        }
+                        Text(total.tokens > 0 && total.tokens == total.unknown ? "待定价" : store.fx.money(total.cost))
+                            .font(.system(size: 22, weight: .semibold, design: .rounded))
+                            .monospacedDigit().lineLimit(1).minimumScaleFactor(0.66).frame(height: 32)
+                    }.frame(width: 145, alignment: .leading)
                     Metric(label: "用量记录", value: store.countStyle.records(total.requests), size: 18)
                     Metric(label: "缓存命中率", value: total.hit, size: 18)
                 }

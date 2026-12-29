@@ -232,18 +232,31 @@ import SwiftUI
     var sortByCost = false
     var agent = ""
     var selected = ""
+    func priceResolution(for model: String) -> (rate: [Double]?, source: PriceSource) {
+        resolveRate(for: model, prices: snapshot.prices, overrides: overrides,
+                    aliases: snapshot.aliases, canonicalModels: snapshot.canonicalModels)
+    }
     var rates: [String:[Double]] {
-        var rates = snapshot.prices.merging(overrides) { _, new in new }
+        var rates = snapshot.prices
         for (alias, target) in snapshot.aliases {
-            if overrides[alias] == nil, let custom = overrides[target] { rates[alias] = custom }
+            if overrides[alias] == nil, target != alias, target != "*", let custom = overrides[target] {
+                rates[alias] = custom
+            }
         }
+        for (variant, target) in snapshot.canonicalModels {
+            if overrides[variant] == nil, target != variant, target != "*", let custom = overrides[target] {
+                rates[variant] = custom
+            }
+        }
+        for (key, custom) in overrides { rates[key] = custom }
         return rates
     }
     var report: Report {
-        Report(rows: snapshot.rows, prices: rates, days: days, selected: selected, agent: agent,
+        Report(rows: snapshot.rows, prices: snapshot.prices, days: days, selected: selected, agent: agent,
                group: group, source: source, included: automaticAgents ? nil : manualAgents,
                calendar: calendar, projectScope: projectScope, sortByCost: sortByCost, projects: snapshot.projects,
-               pinnedProjects: pinnedProjects, aliases: projectAliases)
+               pinnedProjects: pinnedProjects, aliases: projectAliases,
+               overrides: overrides, canonicalModels: snapshot.canonicalModels)
     }
     var today: Int { report.today }
     var showCost: Bool {
