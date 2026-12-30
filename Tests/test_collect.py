@@ -1227,15 +1227,210 @@ class ProjectTest(unittest.TestCase):
         for secret in ('private-text', 'session-private', 'req-2', str(self.work)):
             self.assertNotIn(secret, json.dumps([snap, payload]))
 
-    def test_agent_catalog(self):
+    def test_agent_catalog_and_quota_requires_local_use(self):
+        import agent_catalog
         cli = self.write('.local/bin/devin', '#!/bin/sh\nexit 1')
         cli.chmod(0o755)
+        now = int(c.time.time())
+        series = {
+            'local|copilot|default|AIC': {'points': [[now-7200, 33, now+60], [now-8000, 31, now+60]]},
+            'local|cursor|default|plan': {'points': [[now-1, 40, None]]},
+            'local|codex|private-account|weekly': {'points': [[now, 35, None]]},
+            'local|codex|default|weekly': {'points': [[now-61, 41, now-1]]},
+            'remote|copilot|default|Chat': {'points': [[now-1, 57, None]]},
+            'local|copilot|default|private-window': {'points': [[now, 70, None]]},
+            'local|minimax|default|weekly': {'points': [[now, 101, None], [], [now, True, None]]},
+        }
+        cache = self.write('Library/Application Support/orca/orca-usage-readings.json',
+                           json.dumps(dict(version=1, series=series)))
         with patch.object(c.sys, 'platform', 'darwin'):
             snap = self.run_collect()
             self.assertEqual(len(snap['tools']), 47)
             self.assertTrue(next(x['found'] for x in snap['tools'] if x['name'] == 'Devin'))
             self.assertEqual(snap['rows'], [])
             self.assertEqual(snap['detected'], [])
+            # Unconfigured agents with no local session records are not shown at all.
+            self.assertEqual(snap['quotas'], [])
+            self.assertEqual(snap['quotaGaps'], [])
+            self.assertNotIn('private-', json.dumps(snap))
+            self.assertNotIn('quotas', c._AGENT.export(self.home))
+
+    def test_codex_quota_comes_from_session_logs_without_orca(self):
+        now = int(c.time.time())
+        when = c.dt.datetime.fromtimestamp(now - 120, c.dt.timezone.utc).isoformat().replace('+00:00', 'Z')
+        lines = [
+            dict(type='event_msg', timestamp=when, payload=dict(type='token_count', info=dict(
+                total_token_usage=dict(input_tokens=10, output_tokens=1, cached_input_tokens=0)),
+                rate_limits=dict(primary=dict(used_percent=76.0, window_minutes=300, resets_at=now+3600),
+                                 secondary=dict(used_percent=31.0, window_minutes=10080, resets_at=now+86400)))),
+        ]
+        self.write('.codex/sessions/2026/12/29/rollout-test.jsonl',
+                   '\n'.join(json.dumps(x) for x in lines) + '\n')
+        snap = self.run_collect()
+        self.assertEqual(snap['detected'], ['codex'])
+        self.assertEqual([(q['name'], q['window'], q['used'], q['stale']) for q in snap['quotas']],
+                         [('Codex', '会话', 76, False), ('Codex', '每周', 31, False)])
+
+    def test_claude_quota_from_oauth_usage(self):
+        import agent_catalog
+        now = 1_800_000_000
+        zone = c.ZoneInfo('UTC')
+        self.write('.claude/.credentials.json', json.dumps(
+            {'claudeAiOauth': {'accessToken': 'secret-token', 'expiresAt': now*1000}}))
+        payload = {'five_hour': {'utilization': 12.0, 'resets_at': '2027-01-15T12:00:00Z'},
+                   'seven_day': {'utilization': 43.2, 'resets_at': '2027-01-20T04:00:00Z'}}
+        with patch.object(agent_catalog, '_http_json', return_value=payload) as http:
+            got = agent_catalog.quota_snapshot(self.home, zone, now=now, active={'Claude Code'})
+        self.assertEqual([(q['name'], q['window'], q['used']) for q in got],
+                         [('Claude Code', '会话', 12), ('Claude Code', '每周', 43)])
+        self.assertEqual(http.call_args.args[0], 'https://api.anthropic.com/api/oauth/usage')
+        self.assertNotIn('secret-token', json.dumps(got))
+
+    def test_quota_filters_out_agents_not_used_here(self):
+        now = int(c.time.time())
+        cache = self.write('Library/Application Support/orca/orca-usage-readings.json', json.dumps(dict(
+            version=1, series={
+                'local|copilot|default|AIC': {'points': [[now-60, 33, None]]},
+                'local|codex|default|weekly': {'points': [[now-1, 41, None]]},
+                'local|minimax|default|weekly': {'points': [[now-1, 22, None]]},
+            })))
+        self.write('.claude/.credentials.json', json.dumps({'claudeAiOauth': {'accessToken': 't'}}))
+        self.write('.codex/sessions/2026/12/29/rollout-test.jsonl', json.dumps(dict(
+            type='event_msg', timestamp=c.dt.datetime.fromtimestamp(now - 120, c.dt.timezone.utc).isoformat().replace('+00:00','Z'),
+            payload=dict(type='token_count', info=dict(total_token_usage=dict(input_tokens=1, output_tokens=1, cached_input_tokens=0)),
+                         rate_limits=dict(primary=dict(used_percent=76.0, window_minutes=300, resets_at=now+3600))))) + '\n')
+        with patch('urllib.request.urlopen', side_effect=OSError):
+            snap = self.run_collect()
+        self.assertEqual([(q['name'], q['window']) for q in snap['quotas']],
+                         [('Codex', '会话'), ('Codex', '每周')])
+        self.assertEqual(snap['quotaGaps'], [])
+        self.assertNotIn('secret-token', json.dumps(snap))
+
+    def test_quota_cache_ttl_and_failure_backoff(self):
+        import agent_catalog
+        now = 1_800_000_000
+        zone_utc = c.ZoneInfo('UTC')
+        zone_sh = c.ZoneInfo('Asia/Shanghai')
+        cache_path = self.cache / 'quota_cache.json'
+        self.write('.claude/.credentials.json', json.dumps(
+            {'claudeAiOauth': {'accessToken': 'super-secret-oauth-token'}}))
+        reset_at = now + 65
+        reset_iso = c.dt.datetime.fromtimestamp(reset_at, c.dt.timezone.utc).isoformat().replace('+00:00', 'Z')
+        payload = {'five_hour': {'utilization': 24.0, 'resets_at': reset_iso}}
+        with patch.object(agent_catalog, '_http_json', return_value=payload) as http:
+            first = agent_catalog.quota_snapshot(self.home, zone_utc, now=now, active={'Claude Code'}, cache_path=cache_path)
+            self.assertEqual(http.call_count, 1)
+            self.assertEqual([(q['name'], q['window'], q['used']) for q in first], [('Claude Code', '会话', 24)])
+            raw_cache = cache_path.read_text(encoding='utf-8')
+            self.assertNotIn('super-secret-oauth-token', raw_cache)
+            # Second call within TTL uses cache with zero HTTP calls.
+            cached = agent_catalog.quota_snapshot(self.home, zone_sh, now=now + 50, active={'Claude Code'}, cache_path=cache_path)
+            self.assertEqual(http.call_count, 1)
+            self.assertEqual([(q['name'], q['window'], q['used']) for q in cached], [('Claude Code', '会话', 24)])
+            # At now + 120 (past reset_at = now + 65) early refresh fires and drops expired window.
+            refreshed = agent_catalog.quota_snapshot(self.home, zone_sh, now=now + 120, active={'Claude Code'}, cache_path=cache_path)
+            self.assertEqual(http.call_count, 2)
+            self.assertEqual(refreshed, [])
+        # Use a fresh cache with a future reset window to test TTL hit directly, then failure backoff.
+        cache_path2 = self.cache / 'quota_cache_tz.json'
+        future_iso = c.dt.datetime.fromtimestamp(now + 3600, c.dt.timezone.utc).isoformat().replace('+00:00', 'Z')
+        payload2 = {'five_hour': {'utilization': 30.0, 'resets_at': future_iso}}
+        with patch.object(agent_catalog, '_http_json', return_value=payload2) as http:
+            agent_catalog.quota_snapshot(self.home, zone_utc, now=now + 130, active={'Claude Code'}, cache_path=cache_path2)
+            self.assertEqual(http.call_count, 1)
+            hit = agent_catalog.quota_snapshot(self.home, zone_sh, now=now + 250, active={'Claude Code'}, cache_path=cache_path2)
+            self.assertEqual(http.call_count, 1)
+            expected_sampled = c.dt.datetime.fromtimestamp(now + 130, zone_sh).strftime('%m-%d %H:%M')
+            self.assertEqual(hit[0]['sampled'], expected_sampled)
+        # Early refresh right after window reset (now + 70 past reset at now + 65).
+        short_cache = self.cache / 'quota_cache_short.json'
+        with patch.object(agent_catalog, '_http_json', return_value=payload) as http:
+            agent_catalog.quota_snapshot(self.home, zone_utc, now=now, active={'Claude Code'}, cache_path=short_cache)
+            self.assertEqual(http.call_count, 1)
+            agent_catalog.quota_snapshot(self.home, zone_utc, now=now + 50, active={'Claude Code'}, cache_path=short_cache)
+            self.assertEqual(http.call_count, 1)
+            agent_catalog.quota_snapshot(self.home, zone_utc, now=now + 70, active={'Claude Code'}, cache_path=short_cache)
+            self.assertEqual(http.call_count, 2)
+        # HTTP failure after TTL keeps prior readings and backs off for 300s.
+        with patch.object(agent_catalog, '_http_json', return_value=None) as http:
+            failed = agent_catalog.quota_snapshot(self.home, zone_utc, now=now + 800, active={'Claude Code'}, cache_path=cache_path2)
+            self.assertEqual(http.call_count, 1)
+            self.assertEqual([(q['name'], q['used']) for q in failed], [('Claude Code', 30)])
+            self.assertFalse(json.loads(cache_path2.read_text(encoding='utf-8'))['providers']['Claude Code']['ok'])
+            backed_off = agent_catalog.quota_snapshot(self.home, zone_utc, now=now + 900, active={'Claude Code'}, cache_path=cache_path2)
+            self.assertEqual(http.call_count, 1)
+            self.assertEqual([(q['name'], q['used']) for q in backed_off], [('Claude Code', 30)])
+            agent_catalog.quota_snapshot(self.home, zone_utc, now=now + 1101, active={'Claude Code'}, cache_path=cache_path2)
+            self.assertEqual(http.call_count, 2)
+
+    def test_claude_keychain_isolation_and_backoff(self):
+        import agent_catalog
+        import subprocess
+        now = 1_800_000_000
+        zone = c.ZoneInfo('UTC')
+        cache_path = self.cache / 'quota_keychain.json'
+        with patch.object(c.sys, 'platform', 'darwin'), patch.object(subprocess, 'run') as run:
+            token, reason = agent_catalog._claude_token(self.home)
+            self.assertIsNone(token)
+            self.assertEqual(reason, 'no_creds')
+            run.assert_not_called()
+        with patch.object(agent_catalog, '_can_use_mac_keychain', return_value=True), \
+             patch.object(subprocess, 'run', side_effect=subprocess.TimeoutExpired('security', 1.5)) as run:
+            got = agent_catalog.quota_snapshot(self.home, zone, now=now, active={'Claude Code'}, cache_path=cache_path)
+            self.assertEqual(got, [])
+            self.assertEqual(run.call_count, 1)
+            entry = json.loads(cache_path.read_text(encoding='utf-8'))['providers']['Claude Code']
+            self.assertEqual(entry['keychain_blocked_until'], now + agent_catalog.QUOTA_KEYCHAIN_BACKOFF)
+            # Past QUOTA_FAILURE_TTL (300s) but still inside keychain backoff: security CLI must not run.
+            agent_catalog.quota_snapshot(self.home, zone, now=now + 600, active={'Claude Code'}, cache_path=cache_path)
+            self.assertEqual(run.call_count, 1)
+            # Credentials file arriving during backoff is used immediately without touching Keychain.
+            self.write('.claude/.credentials.json', json.dumps({'claudeAiOauth': {'accessToken': 'file-tok'}}))
+            payload = {'five_hour': {'utilization': 15.0, 'resets_at': '2027-01-15T12:00:00Z'}}
+            with patch.object(agent_catalog, '_http_json', return_value=payload) as http:
+                recovered = agent_catalog.quota_snapshot(self.home, zone, now=now + 601, active={'Claude Code'}, cache_path=cache_path)
+            self.assertEqual([(q['name'], q['used']) for q in recovered], [('Claude Code', 15)])
+            self.assertEqual(http.call_count, 1)
+            self.assertEqual(run.call_count, 1)
+
+    def test_codex_log_fallback_skips_when_api_succeeds_and_reads_tail(self):
+        import agent_catalog
+        now = 1_800_000_000
+        zone = c.ZoneInfo('UTC')
+        cache_path = self.cache / 'quota_codex.json'
+        self.write('.codex/auth.json', json.dumps({'tokens': {'access_token': 'tok', 'account_id': 'acct'}}))
+        api_payload = {'rate_limit': {'primary_window': {'used_percent': 22, 'reset_at': now + 3600}}}
+        with patch.object(agent_catalog, '_http_json', return_value=api_payload), \
+             patch.object(agent_catalog, '_codex_log_readings') as scan_logs:
+            cold = agent_catalog.quota_snapshot(self.home, zone, now=now, active={'Codex'}, cache_path=cache_path)
+            warm = agent_catalog.quota_snapshot(self.home, zone, now=now + 60, active={'Codex'}, cache_path=cache_path)
+        self.assertEqual([(q['name'], q['used']) for q in cold], [('Codex', 22)])
+        self.assertEqual([(q['name'], q['used']) for q in warm], [('Codex', 22)])
+        scan_logs.assert_not_called()
+
+        # Remove auth.json and verify large newer file is tail-scanned and older file is skipped.
+        (self.home / '.codex/auth.json').unlink()
+        when_new = c.dt.datetime.fromtimestamp(now - 60, c.dt.timezone.utc).isoformat().replace('+00:00', 'Z')
+        when_old = c.dt.datetime.fromtimestamp(now - 1800, c.dt.timezone.utc).isoformat().replace('+00:00', 'Z')
+        filler = (json.dumps({'type': 'note', 'text': 'x' * 200}) + '\n') * 1500
+        tail_event = json.dumps({
+            'type': 'event_msg', 'timestamp': when_new,
+            'payload': {'rate_limits': {'primary': {'used_percent': 58.0, 'window_minutes': 300, 'resets_at': now + 3600}}}
+        }) + '\n'
+        old_event = json.dumps({
+            'type': 'event_msg', 'timestamp': when_old,
+            'payload': {'rate_limits': {'primary': {'used_percent': 11.0, 'window_minutes': 300, 'resets_at': now + 3600}}}
+        }) + '\n'
+        new_file = self.write('.codex/sessions/2026/12/30/new.jsonl', filler + tail_event)
+        old_file = self.write('.codex/sessions/2026/12/30/old.jsonl', old_event)
+        os.utime(new_file, (now, now))
+        os.utime(old_file, (now - 1200, now - 1200))
+        self.assertGreater(new_file.stat().st_size, agent_catalog.CODEX_LOG_TAIL_BYTES)
+        orig_scan = agent_catalog._scan_codex_lines
+        with patch.object(agent_catalog, '_scan_codex_lines', wraps=orig_scan) as wrapped_scan:
+            fallback = agent_catalog.quota_snapshot(self.home, zone, now=now + 120, active={'Codex'})
+        self.assertEqual([(q['name'], q['window'], q['used']) for q in fallback], [('Codex', '会话', 58)])
+        self.assertEqual(wrapped_scan.call_count, 1)
 
     def test_pi_family_and_kimi_usage(self):
         for path in ('.pi/agent/sessions/demo/', '.omp/agent/sessions/demo/', '.openclaw/agents/main/sessions/'):

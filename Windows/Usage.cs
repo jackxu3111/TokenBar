@@ -216,9 +216,23 @@ namespace TokenBar
         public bool found;
     }
 
+    public sealed class QuotaReading
+    {
+        public string name, window, sampled;
+        public int used;
+        public bool stale;
+    }
+
+    public sealed class QuotaGap
+    {
+        public string name, status;
+    }
+
     public sealed class Snapshot
     {
         public AgentTool[] tools { get; set; } = new AgentTool[0];
+        public QuotaReading[] quotas { get; set; } = new QuotaReading[0];
+        public QuotaGap[] quotaGaps { get; set; } = new QuotaGap[0];
         public string[] detected { get; set; }
         public string clock { get; set; }
         public string today { get; set; }

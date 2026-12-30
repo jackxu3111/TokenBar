@@ -1144,11 +1144,14 @@ def snapshot(db, zone, labels):
             by_session = {tuple(row[:4]): row[7:9] for row in verified}
             for row in rows[tail_start:]:
                 row.extend(by_session.get(tuple(row[:4]), ()))
-    tools = []
+    tools, quotas, gaps = [], [], []
     try:
         directory = load_sibling('agent_catalog')
         recorded = {r[1] for r in rows if r[9] == 'local'}
         tools = directory.command_catalog(HOME, detected, recorded)
+        active = directory.quota_providers(HOME, detected, recorded)
+        quotas = directory.quota_snapshot(HOME, zone, active=active, cache_path=ROOT / 'quota_cache.json')
+        gaps = directory.quota_gaps(quotas, active)
     except (ImportError, OSError, ValueError, OverflowError):
         run_warnings.add('工具目录暂不可用')
     builtin_models, builtin_aliases = load_builtin_prices(run_warnings)
@@ -1157,7 +1160,8 @@ def snapshot(db, zone, labels):
     rates['*'] = DEFAULT_RATE
     now = dt.datetime.now(zone)
     print(json.dumps(dict(clock=now.strftime("%H:%M:%S"), today=now.date().isoformat(),
-                          rows=rows, projects=catalog, detected=detected, tools=tools, prices=rates, aliases=aliases,
+                          rows=rows, projects=catalog, detected=detected, tools=tools, quotas=quotas,
+                          quotaGaps=gaps, prices=rates, aliases=aliases,
                           canonicalModels=canonical, sources=sources, warnings=sorted(run_warnings))))
 
 

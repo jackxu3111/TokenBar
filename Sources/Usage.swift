@@ -235,6 +235,16 @@ struct AgentTool: Decodable, Sendable {
     let found: Bool
 }
 
+struct QuotaReading: Decodable, Sendable {
+    let name, window, sampled: String
+    let used: Int
+    let stale: Bool
+}
+
+struct QuotaGap: Decodable, Sendable {
+    let name, status: String
+}
+
 struct Snapshot: Decodable, Sendable {
     let rows: [Entry]
     let prices: [String:[Double]]
@@ -242,6 +252,8 @@ struct Snapshot: Decodable, Sendable {
     let aliases: [String:String]
     let detected: Set<String>
     var tools: [AgentTool] = []
+    var quotas: [QuotaReading] = []
+    var quotaGaps: [QuotaGap] = []
     var projects: [String: ProjectInfo] = [:]
     var canonicalModels: [String: String] = [:]
     var sources: [RemoteSource] = []
@@ -270,7 +282,7 @@ struct Snapshot: Decodable, Sendable {
 
 extension Snapshot {
     private enum CodingKeys: CodingKey {
-        case rows, prices, warnings, aliases, detected, tools, projects, canonicalModels, sources, today
+        case rows, prices, warnings, aliases, detected, tools, quotas, quotaGaps, projects, canonicalModels, sources, today
     }
 
     init(from decoder: Decoder) throws {
@@ -281,6 +293,8 @@ extension Snapshot {
         aliases = try c.decode([String: String].self, forKey: .aliases)
         detected = try c.decode(Set<String>.self, forKey: .detected)
         tools = try c.decodeIfPresent([AgentTool].self, forKey: .tools) ?? []
+        quotas = try c.decodeIfPresent([QuotaReading].self, forKey: .quotas) ?? []
+        quotaGaps = try c.decodeIfPresent([QuotaGap].self, forKey: .quotaGaps) ?? []
         let labels = try c.decodeIfPresent([String: ProjectInfo].self, forKey: .projects) ?? [:]
         projects = labels.filter { !normalizeProjectID($0.key).isEmpty }
         canonicalModels = try c.decodeIfPresent([String: String].self, forKey: .canonicalModels) ?? [:]

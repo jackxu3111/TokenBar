@@ -115,7 +115,7 @@ struct AgentSettings: View {
             }.padding(12).glassInset()
             HStack {
                 Text("统计智能体").font(.headline)
-                Button("工具目录", systemImage: "list.bullet.rectangle") { showingTools = true }
+                Button("工具与额度", systemImage: "list.bullet.rectangle") { showingTools = true }
                     .buttonStyle(.borderless).controlSize(.small)
                 Spacer()
                 Picker("统计模式", selection: Binding(
@@ -180,16 +180,42 @@ struct ToolDirectory: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Button("返回设置", systemImage: "chevron.left") { showing = false }.controlSize(.small)
-                Text("工具目录").font(.headline)
+                Text("工具与额度").font(.headline)
                 Spacer()
-                TextField("搜索工具或命令", text: $query).frame(width: 185)
+                TextField("搜索工具、命令或服务", text: $query).frame(width: 185)
             }
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 9) {
+                    let readings = snapshot.quotas.filter { query.isEmpty || $0.name.localizedCaseInsensitiveContains(query) }
+                    let gaps = snapshot.quotaGaps.filter { query.isEmpty || $0.name.localizedCaseInsensitiveContains(query) }
+                    if !readings.isEmpty || !gaps.isEmpty {
+                        Text("账户额度 · 本机").font(.headline)
+                        ForEach(readings.indices, id: \.self) { i in
+                            let quota = readings[i]
+                            HStack {
+                                Text(quota.name).fontWeight(.medium).frame(width: 110, alignment: .leading)
+                                Text(quota.window).foregroundStyle(.secondary)
+                                Spacer()
+                                ProgressView(value: Double(quota.used), total: 100).frame(width: 70)
+                                Text("已用 \(quota.used)%").frame(width: 70, alignment: .trailing)
+                                Text((quota.stale ? "旧读数 " : "") + quota.sampled)
+                                    .foregroundStyle(.secondary).font(.caption)
+                                    .frame(width: 120, alignment: .trailing)
+                            }.monospacedDigit()
+                        }
+                        ForEach(gaps, id: \.name) { gap in
+                            HStack {
+                                Text(gap.name).fontWeight(.medium)
+                                Spacer()
+                                Text(gap.status).font(.callout).foregroundStyle(.secondary)
+                            }
+                        }
+                        Divider().padding(.vertical, 4)
+                    }
                     if !tools.isEmpty {
                         Text("命令检测 · \(tools.filter(\.found).count) / \(tools.count) 项").font(.headline)
-                    } else {
-                        Text("没有匹配的工具").foregroundStyle(.secondary)
+                    } else if readings.isEmpty && gaps.isEmpty {
+                        Text("没有匹配的工具或服务").foregroundStyle(.secondary)
                     }
                     ForEach(tools, id: \.name) { tool in
                         HStack {

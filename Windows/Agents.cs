@@ -154,8 +154,8 @@ namespace TokenBar
         }
         void ToolDirectory()
         {
-            TextAt(canvas, "工具目录", 20, 61, 160, 15, Ink, true);
-            var search = Put(canvas, new TextBox { Padding = new Thickness(6), ToolTip = "搜索工具或命令" },
+            TextAt(canvas, "工具与额度", 20, 61, 160, 15, Ink, true);
+            var search = Put(canvas, new TextBox { Padding = new Thickness(6), ToolTip = "搜索工具、命令或服务" },
                              302, 55, 238, 31);
             var list = Scroll(19, 99, 526, 527);
             void UpdateList()
@@ -163,10 +163,34 @@ namespace TokenBar
                 list.Children.Clear();
                 string query = search.Text.Trim();
                 bool Matches(string name) => name.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0;
+                var readings = data.quotas.Where(q => Matches(q.name)).ToArray();
+                var gaps = data.quotaGaps.Where(g => Matches(g.name)).ToArray();
+                if (readings.Length + gaps.Length > 0)
+                {
+                    list.Children.Add(new TextBlock { Text = "账户额度 · 本机", FontWeight = FontWeights.Bold });
+                    foreach (var quota in readings)
+                    {
+                        var row = new Canvas { Height = 32 };
+                        TextAt(row, quota.name, 0, 7, 112, 12, Ink, true);
+                        TextAt(row, quota.window, 115, 7, 87, 12, Muted);
+                        Box(row, 205, 14, 70, 5, Track, 2);
+                        if (quota.used > 0) Box(row, 205, 14, .7 * quota.used, 5, Blue, 2);
+                        TextAt(row, $"已用 {quota.used}%", 279, 7, 78, 12, Ink, false, TextAlignment.Right);
+                        TextAt(row, (quota.stale ? "旧读数 " : "") + quota.sampled, 358, 8, 139, 11, Muted, false, TextAlignment.Right);
+                        list.Children.Add(row);
+                    }
+                    foreach (var gap in gaps)
+                    {
+                        var row = new Canvas { Height = 30 };
+                        TextAt(row, gap.name, 0, 6, 160, 12, Ink, true);
+                        TextAt(row, gap.status, 165, 6, 332, 12, Muted, false, TextAlignment.Right);
+                        list.Children.Add(row);
+                    }
+                }
                 var matches = data.tools.Where(t => Matches(t.name) || Matches(t.command)).ToArray();
                 if (matches.Length == 0)
                 {
-                    if (list.Children.Count == 0) list.Children.Add(new TextBlock { Text = "没有匹配的工具", Foreground = Muted });
+                    if (list.Children.Count == 0) list.Children.Add(new TextBlock { Text = "没有匹配的工具或服务", Foreground = Muted });
                     return;
                 }
                 list.Children.Add(new TextBlock {
@@ -228,7 +252,7 @@ namespace TokenBar
             var available = Available();
             var keys = prefs.order.Where(k => available.Contains(k) || prefs.selected.Contains(k)).ToArray();
             TextAt(p, "统计智能体", 20, 309, 128, 15, Ink, true);
-            Chip(p, "工具目录   ›", 123, 306, 117, () => { page = "tools"; Render(); });
+            Chip(p, "工具与额度   ›", 123, 306, 117, () => { page = "tools"; Render(); });
             Segments(p, 337, 306, 209, new[] { "自动识别", "手动选择" }, prefs.manual ? 1 : 0, i =>
                 SelectAgents(i == 0 ? null : prefs.selected.Count > 0 ? prefs.selected.ToArray() : available));
             TextAt(p, prefs.manual ? "仅统计勾选的智能体，取消勾选保留原记录。" : "自动纳入新发现的日志和历史记录。点击智能体可切换到手动选择。", 20, 338, 523, 12, Muted);
