@@ -60,6 +60,9 @@ import SwiftUI
         precondition(restored.quote?.rate == 7.1)
         fx.yuan = false
         let store = Store(fx: fx, automatic: false, defaults: defaults)
+        store.snapshot = Snapshot(rows: [], prices: [:], warnings: [], aliases: [:], detected: ["qoder"])
+        precondition(names["qoder"] == "Qoder CLI" && AgentPicker.icons["qoder"] != nil)
+        precondition(store.visibleAgents == ["qoder"] && store.report.daily.isEmpty)
         store.snapshot = snapshot
         precondition(store.group == 3 && store.projectScope == .all && !store.sortByCost)
         precondition(snapshot.prices["*"] == [0.3,1.2,0.006,0] && snapshot.aliases["*"] == nil && report.sum.unknown == 0)

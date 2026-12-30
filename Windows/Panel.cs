@@ -196,8 +196,12 @@ namespace TokenBar
                 Segments(p, 260, 114, 272, new[] { "今天", "近 7 天", "近 30 天", "全部" }, Array.IndexOf(periods, days), i => { days = periods[i]; Render(); });
             }
             var t = r.Sum;
+            bool missingQoderTokens = r.Daily.Count == 0 && projectScope == null
+                && (agent == "qoder" || (agent == null && VisibleAgents().SequenceEqual(new[] { "qoder" })))
+                && (source == "" || source == "local") && data.detected.Contains("qoder");
             string[] values ={Count(t.Tokens),Money(t.Cost),prefs.chinese?Count(t.Records):t.Records.ToString("N0"),
                 t.Input==0?"—":((double)t.Cached/t.Input*100).ToString("0.0")+"%"};
+            if (missingQoderTokens) values[0] = values[1] = "—";
             double[] pos = { 31, 151, 309, 429, 540 };
             for (int i = 0; i < 4; i++)
             {
@@ -212,14 +216,18 @@ namespace TokenBar
                     fbLabel.MouseLeftButtonUp += (s, e) => { missing = true; page = "prices"; Render(); };
                 }
                 var label = TextAt(p, values[i], pos[i], 166, pos[i + 1] - pos[i] - 3, 25 - i * 2, i == 0 ? Blue : Ink, true);
-                label.FontFamily = new FontFamily("Segoe UI"); label.ToolTip = i == 0 ? t.Tokens.ToString("N0") : values[i];
+                label.FontFamily = new FontFamily("Segoe UI"); label.ToolTip = i == 0 && !missingQoderTokens ? t.Tokens.ToString("N0") : values[i];
                 if (values[i].Length > 10) label.FontSize = 18;
             }
             var activeSources = ActiveSources();
             string split;
             string splitTip = null;
             bool showAllHistory = false;
-            if (activeSources.Length == 0 && source == "")
+            if (missingQoderTokens)
+            {
+                split = "已识别 Qoder CLI · 本机日志暂无有效 Token 数据，Credits 无法直接换算";
+            }
+            else if (activeSources.Length == 0 && source == "")
             {
                 split = "本机统计";
                 var connect = Chip(p, "接入远程", 448, 198, 81, () => { page = "remotes"; Render(); }, false, 20);

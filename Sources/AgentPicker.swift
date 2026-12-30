@@ -5,12 +5,12 @@ struct AgentPicker: View {
     @State private var hovered: String?
 
     static let order = ["claude", "codex", "grokbuild", "opencode", "agy", "copilot",
-                        "codebuddy", "workbuddy", "gemini", "claude-desktop", "zcode"]
+                        "codebuddy", "workbuddy", "qoder", "gemini", "claude-desktop", "zcode"]
     static let icons: [String: NSImage] = {
         let url = Bundle.main.resourceURL!.appendingPathComponent("Icons")
         var images = [String: NSImage]()
         for key in order {
-            images[key] = NSImage(contentsOf: url.appendingPathComponent(key + (["agy", "opencode", "zcode"].contains(key) ? ".png" : ".svg")))
+            images[key] = NSImage(contentsOf: url.appendingPathComponent(key + (["agy", "opencode", "qoder", "zcode"].contains(key) ? ".png" : ".svg")))
         }
         return images
     }()

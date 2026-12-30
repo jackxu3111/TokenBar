@@ -27,6 +27,7 @@ TOKEN_RE = re.compile(r'^[\x21-\x7e]{1,512}$')
 UUID_RE = re.compile(r'([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})$')
 LINE_MARKERS = {
     'claude': (b'"usage"', b'\\u0075'),
+    'qoder': (b'"usage"', b'\\u0075'),
     'codebuddy': (b'"usage"', b'\\u0075'),
     'workbuddy': (b'"usage"', b'\\u0075'),
     'agy': (b'PLANNER_RESPONSE', b'\\u0050'),
@@ -458,15 +459,24 @@ def parse_event(app, x, path):
             int(x.get('cache_read_tokens', 0) or 0),
             0,
         )
-    if app == 'claude':
+    if app in ('claude', 'qoder'):
         if kind != 'assistant':
             return None
         msg = x.get('message') or {}
-        if not isinstance(msg, dict) or not msg.get('usage'):
+        if not isinstance(msg, dict) or not msg.get('usage') or msg.get('model') == '<synthetic>':
             return None
-        if not msg.get('id') or msg.get('model') == '<synthetic>':
-            return None
+        key = msg.get('id')
         u = msg['usage']
+        if app == 'qoder':
+            # Streamed fragments share the message ID. Credits are not token counts.
+            key = key or u.get('request_id') or x.get('uuid')
+            counts = tuple(valid_int(u.get(field)) for field in (
+                'input_tokens', 'output_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens'))
+            if not key or not any(counts):
+                return None
+            return when, x.get('sessionId') or path.stem, key, msg.get('model'), *counts
+        if not key:
+            return None
         read = int(u.get('cache_read_input_tokens', 0) or 0)
         write = int(u.get('cache_creation_input_tokens', 0) or 0)
         return (
@@ -519,18 +529,22 @@ def parse_event(app, x, path):
     return None
 
 
+LOG_PATTERNS = (
+    ('codex', '.codex/*sessions/**/*.jsonl'),
+    ('claude', '.claude/projects/**/*.jsonl'),
+    ('codebuddy', '.codebuddy/projects/**/*.jsonl'),
+    ('workbuddy', '.workbuddy-ai/projects/**/*.jsonl'),
+    ('qoder', '.qoder/projects/**/*.jsonl'),
+    ('qoder', '.qoder-cn/projects/**/*.jsonl'),
+    ('copilot', '.copilot/session-state/*/events.jsonl'),
+    ('gemini', '.gemini/tmp/*/chats/session-*.jsonl'),
+    ('grokbuild', '.grok/sessions/*/*/usage.json'),
+)
+
+
 def iter_files(home):
     seen_paths = set()
-    patterns = (
-        ('codex', '.codex/*sessions/**/*.jsonl'),
-        ('claude', '.claude/projects/**/*.jsonl'),
-        ('codebuddy', '.codebuddy/projects/**/*.jsonl'),
-        ('workbuddy', '.workbuddy-ai/projects/**/*.jsonl'),
-        ('copilot', '.copilot/session-state/*/events.jsonl'),
-        ('gemini', '.gemini/tmp/*/chats/session-*.jsonl'),
-        ('grokbuild', '.grok/sessions/*/*/usage.json'),
-    )
-    for app, pattern in patterns:
+    for app, pattern in LOG_PATTERNS:
         for path in sorted(home.glob(pattern)):
             if path.is_symlink() or not path.is_file():
                 continue

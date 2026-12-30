@@ -115,6 +115,7 @@ PARSER_VERSIONS = {
     'claude': 5,
     'codebuddy': 2,
     'workbuddy': 2,
+    'qoder': 1,
     'copilot': 2,
     'gemini': 2,
     'agy': 3,
@@ -305,10 +306,7 @@ def resolve_agy_dir(warnings_set=None, config=None):
 
 def files(extra_agy=_UNSET):
     seen_paths = set()
-    for app, pattern in [('codex','.codex/*sessions/**/*.jsonl'),
-                         ('claude','.claude/projects/**/*.jsonl'),('codebuddy','.codebuddy/projects/**/*.jsonl'),
-                         ('workbuddy','.workbuddy-ai/projects/**/*.jsonl'),('copilot','.copilot/session-state/*/events.jsonl'),
-                         ('gemini','.gemini/tmp/*/chats/session-*.jsonl'),('grokbuild','.grok/sessions/*/*/usage.json')]:
+    for app, pattern in _AGENT.LOG_PATTERNS:
         for path in HOME.glob(pattern):
             if path.is_symlink() or not path.is_file():
                 continue
@@ -1112,7 +1110,7 @@ def snapshot(db, zone, labels):
                 tail = db.execute("""select t.id,t.t,t.app,t.model,t.sid,t.i,t.o,t.r,t.w,
                                             e.verified_read,e.verified_write
                                      from tail t left join tail_cache_evidence e on e.tail_id=t.id
-                                     where t.app in ('claude','codebuddy','workbuddy','codex')""")
+                                     where t.app in ('claude','codebuddy','workbuddy','qoder','codex')""")
                 rows, catalog = projects.annotate(db, meta, rows, tail, [], tail_start, zone)
             except Exception:
                 db.execute('rollback to attribution')

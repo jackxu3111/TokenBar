@@ -1183,6 +1183,50 @@ class ProjectTest(unittest.TestCase):
                       content='private-conversation') for n,(mid,cwd) in enumerate(pairs)]
         return self.write(app + '/projects/demo/' + sid + '.jsonl', '\n'.join(map(json.dumps,lines)))
 
+    def test_qoder_detects_each_edition_without_token_counts(self):
+        for root in ('.qoder', '.qoder-cn'):
+            with self.subTest(root=root):
+                usage = dict(input_tokens=0, output_tokens=0, cache_read_input_tokens=0,
+                             cache_creation_input_tokens=0, credits=0.79, billable=True)
+                row = dict(type='assistant', timestamp='2026-12-29T12:00:56.222Z',
+                           message=dict(id='reply', model='auto', usage=usage))
+                path = self.write(root + '/projects/demo/s.jsonl', json.dumps(row))
+                for _ in range(2):
+                    snap = self.run_collect()
+                    self.assertEqual(snap['detected'], ['qoder'])
+                    self.assertEqual(snap['rows'], [])
+                    self.assertNotIn('qoder', snap['warnings'])
+                self.assertEqual(c._AGENT.export(self.home)['events'], {})
+                path.unlink()
+
+    def test_qoder_local_remote_dedup_and_project_split(self):
+        first = dict(type='assistant', timestamp='2026-12-29T12:00:56.222Z', sessionId='session-private',
+                     cwd=str(self.work/'First'), message=dict(id='reply-1', model='Demo', content='private-text',
+                         usage=dict(input_tokens=12, output_tokens=4, cache_read_input_tokens=20,
+                                    cache_creation_input_tokens=3, credits=0.1)))
+        second = dict(first, cwd=str(self.work/'Second'), message=dict(
+            model='Demo', usage=dict(request_id='req-2', input_tokens=9, output_tokens=2)))
+        partial = dict(first, message=dict(id='reply-1', model='Demo'))
+        self.write('.qoder/projects/demo/one.jsonl', '\n'.join(map(json.dumps, [
+            partial, first, dict(first, type='user', message=dict(id='ignore', usage=dict(input_tokens=50)))])))
+        self.write('.qoder-cn/projects/demo/two.jsonl', '\n'.join(map(json.dumps, [first, second, second])))
+        expected = {'First': [1, 12, 4, 20, 3], 'Second': [1, 9, 2, 0, 0]}
+        for _ in range(2):
+            snap = self.run_collect()
+            self.assertEqual(snap['detected'], ['qoder'])
+            self.assertEqual(len(snap['rows']), 2)
+            self.assertEqual({snap['projects'][r[11]]['name']: r[4:9] for r in snap['rows']}, expected)
+            for row in snap['rows']:
+                self.assertEqual(row[:4], ['2026-12-29', 'qoder', 'demo', c.digest('session-private')])
+                self.assertEqual(len(row), 12)
+        payload = c._AGENT.export(self.home)
+        self.assertTrue(payload['complete'])
+        self.assertEqual(payload['counts']['qoder_files'], 2)
+        self.assertCountEqual([r[3:] for r in payload['events'].values()],
+                              [[12, 4, 20, 3, 'qoder'], [9, 2, 0, 0, 'qoder']])
+        for secret in ('private-text', 'session-private', 'req-2', str(self.work)):
+            self.assertNotIn(secret, json.dumps([snap, payload]))
+
     def test_cross_agent_git_and_privacy(self):
         repo = self.work / 'Repo'
         url = 'https://user:private-credential@github.com/Owner/Repo.git?secret#frag'

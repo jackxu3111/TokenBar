@@ -277,7 +277,7 @@ def codex_log(path, deadline):
 CHAT_KEYS = re.compile(br'"(?:usage|cwd|sessionId)"')
 
 
-def chat_log(path, deadline):
+def chat_log(path, deadline, *, qoder=False):
     last = None
 
     def repeated(line):
@@ -300,10 +300,16 @@ def chat_log(path, deadline):
             cwd_marker = b'"cwd":' + json.dumps(obj['cwd'], ensure_ascii=False).encode()
         msg = obj.get('message')
         mid = msg.get('id') if isinstance(msg, dict) else None
+        if qoder and not mid and isinstance(msg, dict) and isinstance(msg.get('usage'), dict):
+            mid = msg['usage'].get('request_id') or obj.get('uuid')
         meta = obj.get('providerData') or {}
         if not mid and meta.get('messageId'):
             mid = str(meta['messageId']) + ':' + str(meta.get('stepSeq'))
         yield sid, obj['cwd'], '', mid, ()
+
+
+def qoder_log(path, deadline):
+    return chat_log(path, deadline, qoder=True)
 
 
 def opencode(path, deadline):
@@ -438,10 +444,14 @@ def sources(home, oc, extra_agy=None):
         ('claude', home, '.claude/projects/**/*.jsonl', chat_log),
         ('codebuddy', home, '.codebuddy/projects/**/*.jsonl', chat_log),
         ('workbuddy', home, '.workbuddy-ai/projects/**/*.jsonl', chat_log),
+        ('qoder', home, '.qoder/projects/**/*.jsonl', qoder_log),
+        ('qoder', home, '.qoder-cn/projects/**/*.jsonl', qoder_log),
         ('codex', home, '.codex/*sessions/**/*.jsonl', codex_log),
     ])
     for app, base, pattern, reader in entries:
         for path in sorted(base.glob(pattern)):
+            if app == 'qoder' and (path.is_symlink() or not path.is_file()):
+                continue
             yield app, path, reader
 
 
@@ -528,7 +538,7 @@ class Metadata:
         if not labels:
             # Resume in cursor order within each class. A large log should never
             # block all the inexpensive name lookups on the next refresh.
-            candidates.sort(key=lambda item: item[2] in (chat_log, codex_log))
+            candidates.sort(key=lambda item: item[2] in (chat_log, qoder_log, codex_log))
         for app, path, reader in candidates:
             key = pid_for(self.secret, str(path))
             try:
@@ -858,12 +868,12 @@ def annotate(db, meta, rows, tail, gcp, tail_start, zone):
         add('archive', day, app, model, '', False, pid, nums)
     for t, app, model, sid, pid, *nums in db.execute("""select t,orig_app,norm_model,orig_sid_digest,
             pid,cnt,i,o,r,w from cc_req_evidence where first_gone_at is null"""):
-        if sid and app in ('claude','codebuddy','workbuddy'):
+        if sid and app in ('claude','codebuddy','workbuddy','qoder'):
             day = dt.datetime.fromtimestamp(t, zone).date().isoformat()
             add('cc', day, app, model, sid, False, pid, nums)
     for event in tail:
         key, t, app, model, sid = event[:5]
-        by_message = app in ('claude','codebuddy','workbuddy')
+        by_message = app in ('claude','codebuddy','workbuddy','qoder')
         checked = len(event) >= 11 and event[9] is not None
         if by_message or checked:
             day = dt.datetime.fromtimestamp(t, zone).date().isoformat()

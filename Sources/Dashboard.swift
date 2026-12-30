@@ -6,6 +6,9 @@ struct Dashboard: View {
         @Bindable var exchange = store.fx
         let report = store.report
         let total = report.sum
+        let missingQoderTokens = report.daily.isEmpty && store.projectScope == .all
+            && (store.agent == "qoder" || (store.agent.isEmpty && store.visibleAgents == ["qoder"]))
+            && (store.source.isEmpty || store.source == "local") && store.snapshot.detected.contains("qoder")
         VStack(spacing: 12) {
             if store.visibleAgents.isEmpty && !store.busy {
                 Button("当前范围没有智能体 · 打开设置", systemImage: "gearshape") { store.settings = true }
@@ -35,8 +38,8 @@ struct Dashboard: View {
                     }
                 }
                 HStack(alignment: .bottom, spacing: 12) {
-                    Metric(label: "Token 总量", value: store.countStyle.tokens(total.tokens), size: 27)
-                        .foregroundStyle(Color.ink).help(total.tokens.formatted())
+                    Metric(label: "Token 总量", value: missingQoderTokens ? "—" : store.countStyle.tokens(total.tokens), size: 27)
+                        .foregroundStyle(Color.ink).help(missingQoderTokens ? "暂无有效 Token 数据" : total.tokens.formatted())
                     VStack(alignment: .leading, spacing: 3) {
                         HStack(spacing: 4) {
                             Text("API 估值").foregroundStyle(Color.secondary).font(.callout)
@@ -50,7 +53,7 @@ struct Dashboard: View {
                                     .help("其中 \(store.fx.money(total.fallbackCost))（\(store.countStyle.tokens(total.fallbackTokens)) Token）按统一价估算 · 点击筛选无单独价格的模型")
                             }
                         }
-                        Text(total.tokens > 0 && total.tokens == total.unknown ? "待定价" : store.fx.money(total.cost))
+                        Text(missingQoderTokens ? "—" : total.tokens > 0 && total.tokens == total.unknown ? "待定价" : store.fx.money(total.cost))
                             .font(.system(size: 22, weight: .semibold, design: .rounded))
                             .monospacedDigit().lineLimit(1).minimumScaleFactor(0.66).frame(height: 32)
                     }.frame(width: 145, alignment: .leading)
@@ -58,7 +61,10 @@ struct Dashboard: View {
                     Metric(label: "缓存命中率", value: total.hit, size: 18)
                 }
                 HStack(spacing: 8) {
-                    if store.activeSources.isEmpty && store.source.isEmpty {
+                    if missingQoderTokens {
+                        Text("已识别 Qoder CLI · 本机日志暂无有效 Token 数据，Credits 无法直接换算")
+                        Spacer()
+                    } else if store.activeSources.isEmpty && store.source.isEmpty {
                         Text("本机统计")
                         Spacer()
                         Button("接入远程来源") {
