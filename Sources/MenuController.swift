@@ -5,6 +5,8 @@ import Observation
     private let store = Store()
     private var item: NSStatusItem?
     private lazy var panel = SlidePanel(store: store)
+    private lazy var annualWindow = AnnualSummaryWindowController()
+    private var annualTimer: Task<Void, Never>?
     private var dismissTask: Task<Void, Never>?
     private var outsideClick: Any?
     private var escapeKey: Any?
@@ -26,6 +28,17 @@ import Observation
         for name in [NSMenu.didBeginTrackingNotification, NSMenu.didEndTrackingNotification] {
             NotificationCenter.default.addObserver(self, selector: #selector(menuTrackingChanged(_:)), name: name, object: nil)
         }
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(recheckAnnualWindow),
+                                                          name: NSWorkspace.didWakeNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(recheckAnnualWindow),
+                                               name: NSNotification.Name.NSSystemClockDidChange, object: nil)
+        store.onOpenAnnualSummary = { [weak self] in
+            guard let self else { return }
+            let screen = self.item?.button?.window?.screen
+            self.dismiss()
+            self.annualWindow.open(from: self.store, anchorScreen: screen)
+        }
+        scheduleAnnualBoundaryTimer()
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         self.item = item
         guard let button = item.button else { return }
@@ -78,10 +91,30 @@ import Observation
         }
     }
 
+    @objc private func recheckAnnualWindow() {
+        store.recomputeAnnualBanner()
+        annualWindow.recheckEligibility(now: store.nowProvider())
+        scheduleAnnualBoundaryTimer()
+    }
+
+    private func scheduleAnnualBoundaryTimer() {
+        annualTimer?.cancel()
+        annualTimer = nil
+        let now = store.nowProvider()
+        guard let next = AnnualWindow.nextBoundary(after: now) else { return }
+        let wait = max(0.05, next.timeIntervalSince(now))
+        annualTimer = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(wait)) } catch { return }
+            await MainActor.run { self?.recheckAnnualWindow() }
+        }
+    }
+
     private func show(preview: Bool) {
         guard let anchor = buttonFrame, let screen = item?.button?.window?.screen else { return }
         dismissTask?.cancel()
         dismissTask = nil
+        store.recomputeAnnualBanner()
+        annualWindow.recheckEligibility(now: store.nowProvider())
         store.shareReport = nil
         store.expanded = false
         store.pricing = false

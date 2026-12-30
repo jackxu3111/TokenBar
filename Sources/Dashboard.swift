@@ -16,22 +16,30 @@ struct Dashboard: View {
             } else {
                 AgentPicker(store: store)
             }
+            if !store.expanded, let teaser = store.annualBannerTeaser {
+                AnnualEntryBanner(store: store, teaser: teaser)
+            }
             VStack(spacing: 12) {
-                HStack {
+                HStack(spacing: 6) {
                     Text("用量概览").font(.headline)
                     Picker("显示币种", selection: $exchange.yuan) {
                         Text("美元").tag(false)
                         Text("人民币").tag(true)
-                    }.labelsHidden().pickerStyle(.segmented).controlSize(.small).frame(width: 113)
+                    }.labelsHidden().pickerStyle(.segmented).controlSize(.small)
+                        .frame(width: store.showExpandedAnnualPill ? 100 : 113)
                         .help(store.fx.status)
-                    Spacer()
+                    if store.showExpandedAnnualPill {
+                        AnnualHeaderPill(store: store)
+                    }
+                    Spacer(minLength: 4)
                     if store.selected.isEmpty {
                         Picker("时段", selection: $store.days) {
                             Text("今天").tag(1)
                             Text("近 7 天").tag(7)
                             Text("近 30 天").tag(30)
                             Text("全部").tag(0)
-                        }.labelsHidden().pickerStyle(.segmented).frame(width: 267).controlSize(.small)
+                        }.labelsHidden().pickerStyle(.segmented)
+                            .frame(width: store.showExpandedAnnualPill ? 230 : 267).controlSize(.small)
                     } else {
                         Button(store.selected, systemImage: "xmark.circle.fill") { store.selected = "" }
                             .help("清除日期筛选")

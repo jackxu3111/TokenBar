@@ -105,7 +105,8 @@ namespace TokenBar
         }
         void Render()
         {
-            int height = expanded || page != "main" ? 686 : 427;
+            double bannerH = ShowCompactAnnualBanner() ? 60 : 0;
+            int height = (expanded || page != "main") ? 686 : 427 + (int)bannerH;
             Place(height); PaintGlass();
             frame.RenderTransform = motion;
             var p = canvas = new Canvas { Width = 562, Height = height - 2 };
@@ -154,7 +155,7 @@ namespace TokenBar
                 Chip(p, busy || syncingRemotes ? "…" : "↻", 373, 14, 31, () => { _ = RefreshUsage(true); }).ToolTip = "刷新用量、远程来源和汇率";
                 Chip(p, "⚙ 设置", 410, 14, 60, () => { page = "settings"; Render(); });
                 Chip(p, "模型定价", 477, 14, 69, () => { page = "prices"; Render(); });
-                Overview(report);
+                Overview(report, bannerH);
             }
             else
             {
@@ -165,7 +166,7 @@ namespace TokenBar
                     if (page == "remote-edit" && editBusy) return;
                     if (backToSettings) { page = "settings"; editingProjectId = null; }
                     else if (page == "remote-edit") page = "remotes";
-                    else page = "main";
+                    else { page = "main"; RecomputeAnnualBanner(); }
                     Render();
                 }, true);
                 if (page == "settings") SettingsPage();
@@ -176,8 +177,8 @@ namespace TokenBar
                 if (page == "prices") Prices(report);
                 if (page == "projects") ProjectsPage();
             }
-            if (height > 427) Footer();
-            else if (error != "") TextAt(p, error, 18, 393, 182, 11, Brushes.DarkRed).ToolTip = error;
+            if (expanded || page != "main") Footer();
+            else if (error != "") TextAt(p, error, 18, 393 + bannerH, 182, 11, Brushes.DarkRed).ToolTip = error;
             UpdateTray();
         }
         void ChangeSource(string next)
@@ -185,22 +186,26 @@ namespace TokenBar
             if (next == source) return;
             source = next;
             ValidateFilters();
+            RecomputeAnnualBanner();
             PublishStatus();
             Render();
         }
         bool cacheDetails;
-        void Overview(Report r)
+        void Overview(Report r, double offset = 0)
         {
             var p = canvas;
             AgentStrip(p, r);
-            Box(p, 17, 101, 528, 279, Soft, 15);
-            TextAt(p, "用量概览", 31, 117, 80, 14, Ink, true);
-            Segments(p, 108, 114, 116, new[] { "美元", "人民币" }, prefs.yuan ? 1 : 0, i => { prefs.yuan = i == 1; Save(); Render(); });
-            if (selected.HasValue) Chip(p, "×  " + selected.Value.ToString("yyyy-MM-dd"), 391, 114, 138, () => { selected = null; Render(); });
+            if (offset > 0) DrawAnnualBanner(p);
+            bool showExpandedPill = ShowExpandedAnnualPill();
+            Box(p, 17, 101 + offset, 528, 279, Soft, 15);
+            TextAt(p, "用量概览", 31, 117 + offset, 70, 14, Ink, true);
+            Segments(p, showExpandedPill ? 100 : 108, 114 + offset, showExpandedPill ? 100 : 116, new[] { "美元", "人民币" }, prefs.yuan ? 1 : 0, i => { prefs.yuan = i == 1; Save(); Render(); });
+            if (showExpandedPill) DrawAnnualExpandedChip(p);
+            if (selected.HasValue) Chip(p, "×  " + selected.Value.ToString("yyyy-MM-dd"), 391, 114 + offset, 138, () => { selected = null; Render(); });
             else
             {
                 int[] periods = { 1, 7, 30, 0 };
-                Segments(p, 260, 114, 272, new[] { "今天", "近 7 天", "近 30 天", "全部" }, Array.IndexOf(periods, days), i => { days = periods[i]; Render(); });
+                Segments(p, showExpandedPill ? 292 : 260, 114 + offset, showExpandedPill ? 240 : 272, new[] { "今天", "近 7 天", "近 30 天", "全部" }, Array.IndexOf(periods, days), i => { days = periods[i]; Render(); });
             }
             var t = r.Sum;
             bool missingQoderTokens = r.Daily.Count == 0 && projectScope == null
@@ -212,17 +217,17 @@ namespace TokenBar
             double[] pos = { 31, 151, 309, 429, 540 };
             for (int i = 0; i < 4; i++)
             {
-                TextAt(p, new[] { "Token 总量", "API 估值", "用量记录", "缓存命中率" }[i], pos[i], 148, 110, 12, Muted);
+                TextAt(p, new[] { "Token 总量", "API 估值", "用量记录", "缓存命中率" }[i], pos[i], 148 + offset, 110, 12, Muted);
                 if (i == 1 && t.FallbackTokens > 0)
                 {
                     int pct = t.Cost > 0 ? (int)Math.Round(t.FallbackCost / t.Cost * 100) : 0;
                     string fbText = t.Cost > 0 ? (pct == 0 && t.FallbackCost > 0 ? "统一价 <1%" : "统一价占 " + pct + "%") : "统一价 " + Count(t.FallbackTokens);
-                    var fbLabel = TextAt(p, fbText, 208, 149, 96, 10, Blue, false, TextAlignment.Right);
+                    var fbLabel = TextAt(p, fbText, 208, 149 + offset, 96, 10, Blue, false, TextAlignment.Right);
                     fbLabel.Cursor = Cursors.Hand;
                     fbLabel.ToolTip = "其中 " + Money(t.FallbackCost) + "（" + Count(t.FallbackTokens) + " Token）按统一价估算 · 点击筛选无单独价格的模型";
                     fbLabel.MouseLeftButtonUp += (s, e) => { missing = true; page = "prices"; Render(); };
                 }
-                var label = TextAt(p, values[i], pos[i], 166, pos[i + 1] - pos[i] - 3, 25 - i * 2, i == 0 ? Blue : Ink, true);
+                var label = TextAt(p, values[i], pos[i], 166 + offset, pos[i + 1] - pos[i] - 3, 25 - i * 2, i == 0 ? Blue : Ink, true);
                 label.FontFamily = new FontFamily("Segoe UI"); label.ToolTip = i == 0 && !missingQoderTokens ? t.Tokens.ToString("N0") : values[i];
                 if (values[i].Length > 10) label.FontSize = 18;
             }
@@ -237,7 +242,7 @@ namespace TokenBar
             else if (activeSources.Length == 0 && source == "")
             {
                 split = "本机统计";
-                var connect = Chip(p, "接入远程", 448, 198, 81, () => { page = "remotes"; Render(); }, false, 20);
+                var connect = Chip(p, "接入远程", 448, 198 + offset, 81, () => { page = "remotes"; Render(); }, false, 20);
                 connect.Background = Brushes.Transparent; ((TextBlock)connect.Child).Foreground = Blue;
             }
             else if (source == "local")
@@ -274,16 +279,16 @@ namespace TokenBar
                 }
                 showAllHistory = r.LastRemoteDay.HasValue && r.RemoteTokens == 0 && (days != 0 || selected.HasValue);
             }
-            var splitLabel = TextAt(p, split, 31, 201, showAllHistory ? 395 : 412, 11, Muted);
+            var splitLabel = TextAt(p, split, 31, 201 + offset, showAllHistory ? 395 : 412, 11, Muted);
             if (!String.IsNullOrEmpty(splitTip)) splitLabel.ToolTip = splitTip;
             if (showAllHistory)
-                Chip(p, "看全部历史", 436, 198, 93, () => { days = 0; selected = null; Render(); }, false, 20);
-            Box(p, 31, 225, 500, 1, Track, 0);
-            TextAt(p, "用量热力图", 31, 238, 92, 14, Ink, true);
-            TextAt(p, "近 53 周", 118, 240, 100, 12, Muted);
-            Segments(p, 415, 235, 116, new[] { "Token", "估值" }, byCost ? 1 : 0, i => { byCost = i == 1; Render(); });
-            DrawHeatmap(r);
-            var expand = Chip(p, expanded ? "收起明细  ⌃" : "展开用量明细  ﹀", 205, 388, 154, () => { expanded = !expanded; Render(); }, false, 24);
+                Chip(p, "看全部历史", 436, 198 + offset, 93, () => { days = 0; selected = null; Render(); }, false, 20);
+            Box(p, 31, 225 + offset, 500, 1, Track, 0);
+            TextAt(p, "用量热力图", 31, 238 + offset, 92, 14, Ink, true);
+            TextAt(p, "近 53 周", 118, 240 + offset, 100, 12, Muted);
+            Segments(p, 415, 235 + offset, 116, new[] { "Token", "估值" }, byCost ? 1 : 0, i => { byCost = i == 1; Render(); });
+            DrawHeatmap(r, offset);
+            var expand = Chip(p, expanded ? "收起明细  ⌃" : "展开用量明细  ﹀", 205, 388 + offset, 154, () => { expanded = !expanded; Render(); }, false, 24);
             expand.Background = Brushes.Transparent; ((TextBlock)expand.Child).Foreground = Blue;
             if (expanded)
             {
@@ -296,7 +301,7 @@ namespace TokenBar
             else cacheDetails = false;
         }
         static readonly Brush[] Palette = new[] { "DBEBFF", "BFDCFF", "9BC8FF", "74B2FF", "5099FA", "327FEF", "1B66E0", "114FC3", "103CA0", "0C2974" }.Select(ColorOf).ToArray();
-        void DrawHeatmap(Report report)
+        void DrawHeatmap(Report report, double offset = 0)
         {
             var p = canvas;
             DateTime first = Today.AddDays(-364 - ((int)Today.DayOfWeek + 6) % 7);
@@ -304,18 +309,18 @@ namespace TokenBar
             Func<Total, double> value = t => byCost ? t.Cost : t.Tokens;
             var sorted = table.Where(v => v.Key >= first && v.Key <= Today).Select(v => value(v.Value)).Where(v => v > 0).OrderBy(v => v).ToArray();
             var hint = "悬停查看每日用量 · 点击筛选";
-            var info = TextAt(p, hint, 31, 350, 352, 11, Muted);
-            TextAt(p, "少", 401, 350, 18, 11, Muted); TextAt(p, "多", 520, 350, 18, 11, Muted);
-            for (int i = 0; i < 10; i++) Box(p, 417 + i * 10, 354, 8, 8, Palette[i], 2);
+            var info = TextAt(p, hint, 31, 350 + offset, 352, 11, Muted);
+            TextAt(p, "少", 401, 350 + offset, 18, 11, Muted); TextAt(p, "多", 520, 350 + offset, 18, 11, Muted);
+            for (int i = 0; i < 10; i++) Box(p, 417 + i * 10, 354 + offset, 8, 8, Palette[i], 2);
             for (int n = 0; n < 371; n++)
             {
                 var d = first.AddDays(n); if (d > Today) break;
                 double x = 31 + n / 7 * 9.45;
-                if (n % 7 == 0 && d.Day <= 7 && n / 7 < 51) TextAt(p, d.Month + "月", x, 262, 34, 10, Muted);
+                if (n % 7 == 0 && d.Day <= 7 && n / 7 < 51) TextAt(p, d.Month + "月", x, 262 + offset, 34, 10, Muted);
                 if (!table.TryGetValue(d, out var t)) t = new Total();
                 double v = value(t); int level = 0;
                 while (v > 0 && level < 9 && v > sorted[(sorted.Length * (level + 1) - 1) / 10]) level++;
-                var cell = Box(p, x, 280 + n % 7 * 9.5, 8, 8, v > 0 ? Palette[level] : ColorOf("150F2339"), 2);
+                var cell = Box(p, x, 280 + offset + n % 7 * 9.5, 8, 8, v > 0 ? Palette[level] : ColorOf("150F2339"), 2);
                 string detail = $"{d:yyyy-MM-dd}   {Count(t.Tokens)} Token   {t.Records:N0} 次   {Money(t.Cost)}";
                 if (selected == d) { cell.BorderBrush = Ink; cell.BorderThickness = new Thickness(1); hint = info.Text = detail; }
                 cell.Cursor = Cursors.Hand;

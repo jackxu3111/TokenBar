@@ -84,7 +84,13 @@ struct RemoteActionError: LocalizedError, Sendable {
 
 @MainActor @Observable final class Store {
     let fx: Exchange
-    var snapshot = Snapshot(rows:[], prices:[:], warnings:[], aliases:[:], detected:[])
+    var snapshot = Snapshot(rows:[], prices:[:], warnings:[], aliases:[:], detected:[]) {
+        didSet {
+            if snapshot.today != oldValue.today || snapshot.rows.count != oldValue.rows.count {
+                recomputeAnnualBanner()
+            }
+        }
+    }
     var overrides: [String: [Double]]
     var busy = false
     @ObservationIgnored private var pendingRefresh = false
@@ -106,10 +112,24 @@ struct RemoteActionError: LocalizedError, Sendable {
     private(set) var managingProjects = false
     var editingProjectID: String?
     var modalOpen = false
-    var shareReport: UsageDigest?
+    var shareReport: UsageDigest? {
+        didSet {
+            if (shareReport != nil) != (oldValue != nil) { resize?() }
+        }
+    }
     var openRemoteSettings = false
     var syncingRemotes = false
     var fullHeight: Bool { expanded || pricing || settings || shareReport != nil }
+    @ObservationIgnored var nowProvider: () -> Date = { .now }
+    @ObservationIgnored var onOpenAnnualSummary: (() -> Void)?
+    private(set) var annualWindow: AnnualWindow?
+    private(set) var annualBannerTeaser: AnnualBannerTeaser?
+    var showCompactAnnualBanner: Bool {
+        !fullHeight && annualWindow != nil && annualBannerTeaser != nil
+    }
+    var showExpandedAnnualPill: Bool {
+        expanded && !settings && !pricing && shareReport == nil && annualWindow != nil
+    }
     var activeSources: [RemoteSource] { snapshot.sources.filter(\.enabled) }
     var sourceNames: [String:String] {
         Dictionary(uniqueKeysWithValues: snapshot.sources.map { ($0.id, $0.name) })
@@ -251,12 +271,38 @@ struct RemoteActionError: LocalizedError, Sendable {
         automaticAgents = keys == nil
         defaults.set(!automaticAgents, forKey: "manualAgentMode")
         validateFilters()
+        recomputeAnnualBanner()
         publishStatus()
     }
 
-    var panelHeight: CGFloat { fullHeight ? 686 : 427 }
+    var panelHeight: CGFloat { fullHeight ? 686 : (showCompactAnnualBanner ? 487 : 427) }
     @ObservationIgnored var resize: (() -> Void)?
     var missingOnly = false
+
+    func recomputeAnnualBanner(now: Date? = nil) {
+        let hadCompactBanner = showCompactAnnualBanner
+        let active = AnnualWindow.active(now: now ?? nowProvider(), snapshotToday: snapshot.today, calendar: calendar)
+        annualWindow = active
+        if let active {
+            let scopeLabel = source == "local" ? "仅本机" : source.isEmpty ? "全部来源" : sourceName(source)
+            annualBannerTeaser = AnnualBannerTeaser.build(
+                window: active,
+                rows: snapshot.rows,
+                source: source,
+                sourceLabel: scopeLabel,
+                included: automaticAgents ? nil : manualAgents
+            )
+        } else {
+            annualBannerTeaser = nil
+        }
+        if showCompactAnnualBanner != hadCompactBanner { resize?() }
+    }
+
+    func openAnnualSummary() {
+        recomputeAnnualBanner()
+        guard annualWindow != nil else { return }
+        onOpenAnnualSummary?()
+    }
 
     func openPricing(missing: Bool = false) {
         missingOnly = missing
@@ -312,6 +358,7 @@ struct RemoteActionError: LocalizedError, Sendable {
         didSet {
             guard source != oldValue else { return }
             validateFilters()
+            recomputeAnnualBanner()
             publishStatus()
         }
     }
@@ -404,6 +451,7 @@ struct RemoteActionError: LocalizedError, Sendable {
         manualAgents = Set(defaults.stringArray(forKey: "manualAgents") ?? [])
         transparency = defaults.object(forKey: "glassTransparency") as? Double ?? 0.56
         self.fx = fx
+        recomputeAnnualBanner()
         guard automatic else { return }
         Task { [weak self] in
             while self != nil && !Task.isCancelled {
@@ -780,6 +828,7 @@ struct RemoteActionError: LocalizedError, Sendable {
             snapshot = loaded
             zone = target
             updated = .now
+            recomputeAnnualBanner()
             error = snapshot.warnings.isEmpty ? "" : "部分记录异常 " + snapshot.warnings.joined(separator:", ")
             if !source.isEmpty && source != "local" && !activeSources.contains(where: { $0.id == source }) {
                 source = "" // didSet validates filters and publishes the new snapshot.

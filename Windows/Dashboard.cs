@@ -83,6 +83,81 @@ namespace TokenBar
             var found = AllSources().FirstOrDefault(s => s.id == id);
             return found != null ? found.name : id;
         }
+        internal Func<DateTime> nowUtcProvider = () => DateTime.UtcNow;
+        AnnualWindow annualWindow;
+        AnnualBannerTeaser annualTeaser;
+        AnnualSummaryWindow annualWindowHost;
+        bool ShowCompactAnnualBanner() => !expanded && page == "main" && annualWindow != null && annualTeaser != null;
+        bool ShowExpandedAnnualPill() => expanded && page == "main" && annualWindow != null;
+        internal void RecomputeAnnualBanner(DateTime? nowUtc = null)
+        {
+            DateTime now = nowUtc ?? nowUtcProvider();
+            annualWindow = AnnualWindow.Active(now, data != null ? data.today : null, String.IsNullOrEmpty(lastZone) ? prefs.zone : lastZone);
+            if (annualWindow != null)
+            {
+                string label = source == "local" ? "仅本机" : String.IsNullOrEmpty(source) ? "全部来源" : SourceName(source);
+                annualTeaser = AnnualBannerTeaser.Build(annualWindow, data != null ? data.rows : null, source, label, Included);
+            }
+            else
+            {
+                annualTeaser = null;
+            }
+        }
+        internal void OpenAnnualSummaryWindow(DateTime? nowUtc = null)
+        {
+            DateTime now = nowUtc ?? nowUtcProvider();
+            RecomputeAnnualBanner(now);
+            if (annualWindow == null)
+            {
+                CloseAnnualWindowHost();
+                return;
+            }
+            if (annualWindowHost != null)
+            {
+                annualWindowHost.PositionOnScreen(anchor);
+                annualWindowHost.Activate();
+                return;
+            }
+            var session = new AnnualSession(
+                data,
+                annualWindow,
+                String.IsNullOrEmpty(lastZone) ? prefs.zone : lastZone,
+                source,
+                Included,
+                custom,
+                prefs.projectAliases,
+                prefs.chinese,
+                prefs.yuan,
+                prefs.fx
+            );
+            var win = new AnnualSummaryWindow(
+                session,
+                Logo,
+                () => AnnualWindow.Active(nowUtcProvider(), data != null ? data.today : null, String.IsNullOrEmpty(lastZone) ? prefs.zone : lastZone) != null,
+                nowUtcProvider
+            );
+            win.Closed += (s, e) => { annualWindowHost = null; };
+            annualWindowHost = win;
+            if (!smoke && IsVisible && preview) Dismiss();
+            win.PositionOnScreen(anchor);
+            win.Show();
+            win.Activate();
+        }
+        void CloseAnnualWindowHost()
+        {
+            var win = annualWindowHost;
+            annualWindowHost = null;
+            if (win != null) win.Close();
+        }
+        internal void RecheckAnnualWindow(DateTime? nowUtc = null)
+        {
+            DateTime now = nowUtc ?? nowUtcProvider();
+            bool hadCompact = ShowCompactAnnualBanner();
+            RecomputeAnnualBanner(now);
+            if (annualWindow == null) CloseAnnualWindowHost();
+            if (IsVisible && page == "main" && (ShowCompactAnnualBanner() != hadCompact || annualWindow == null)) Render();
+            ScheduleAnnualBoundaryTimer();
+        }
         Report Current()
         {
             var merged = data.projects != null
@@ -237,7 +312,8 @@ namespace TokenBar
             };
             PreviewMouseDown += (s, e) => { if (!IsActive) Activate(); };
             Deactivated += (s, e) => { if (!smoke && !menuOpen && !dialogOpen) Dismiss(); };
-            Closed += (s, e) => { badge?.Close(); tray.Dispose(); poll.Stop(); hover.Stop(); };
+            Closed += (s, e) => { CloseAnnualWindowHost(); UnsubscribeAnnualEvents(); badge?.Close(); tray.Dispose(); poll.Stop(); hover.Stop(); };
+            RecomputeAnnualBanner();
             if (!testing) InitTray();
         }
         void FocusProject(string pid)
@@ -463,6 +539,7 @@ namespace TokenBar
                 ValidateFilters();
                 error = data.warnings.Length > 0 ? "部分日志异常 · " + String.Join(", ", data.warnings) : "";
                 lastCollectionUtc = DateTime.UtcNow;
+                RecomputeAnnualBanner();
                 PublishStatus();
                 UpdateTray();
                 if (IsVisible && page == "main" && !dragging) Render();

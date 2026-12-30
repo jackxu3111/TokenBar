@@ -191,8 +191,165 @@ namespace TokenBar
             return !legacy.IsOnlineSource;
         }
 
+        // Same rows and expected totals as Tests/Check.swift. No live account data enters the poster.
+        static AnnualSession CheckAnnualData()
+        {
+            var start = new DateTime(2026, 12, 28, 16, 0, 0, DateTimeKind.Utc);
+            var end = new DateTime(2027, 1, 7, 16, 0, 0, DateTimeKind.Utc);
+            var now = end.AddSeconds(-1);
+            const string zone = "Asia/Shanghai";
+            var first = AnnualWindow.Active(start, "2027-01-01", zone);
+            var final = AnnualWindow.Active(now, "2027-01-07", zone);
+            if (AnnualWindow.NextBoundaryUtc(start.AddSeconds(-1)) != start ||
+                AnnualWindow.NextBoundaryUtc(start) != end || AnnualWindow.NextBoundaryUtc(end) != null ||
+                AnnualWindow.Active(start.AddSeconds(-1), "2026-12-30", zone) != null ||
+                AnnualWindow.Active(end, "2027-01-07", zone) != null ||
+                first.DaysLeft != 10 || first.EndDay != "2026-12-29" || first.IsFinal ||
+                !final.IsFinal || final.EndDay != "2026-12-31" || final.DaysLeft != 1 || final.ClosesAtUtc != end ||
+                AnnualWindow.Active(start, "invalid", "UTC").EndDay != "2026-12-28" ||
+                AnnualWindow.Active(now, "2026-12-30", zone).EndDay != "2026-12-30" ||
+                !AnnualWindow.Active(start.AddDays(3), null, zone).IsFinal ||
+                AnnualWindow.WeekdayIndex(new DateTime(2026, 1, 1)) != 3)
+                throw new InvalidDataException("Annual availability or reporting date");
+
+            var sample = new Snapshot {
+                today = "2027-01-07",
+                prices = new Dictionary<string, double[]> { { "*", new[] { 1d,1,1,1 } }, { "gpt-5", new[] { 2d,1,.5,1 } } },
+                projects = new Dictionary<string, ProjectInfo> {
+                    { "aaaaaaaaaaaaaaaa", new ProjectInfo { name = "本地项目", kind = "git", code = "aaaa" } },
+                    { "bbbbbbbbbbbbbbbb", new ProjectInfo { name = "secret-host", kind = "dir", code = "bbbb" } },
+                    { "cccccccccccccccc", new ProjectInfo { name = "云端项目", kind = "dir", code = "cccc" } }
+                },
+                sources = new[] { new RemoteSource { id = "srv-id", name = "Cloud Lab", enabled = true,
+                                                    kind = "ssh", endpoint = "login@secret-host:22" } },
+                rows = new[] {
+                    new object[] { "2025-12-31","codex","gpt-5","before",1,999,0,0,0 },
+                    new object[] { "2026-01-01","codex","gpt-5","private-session",1,60,20,20,0,"local",false,"aaaaaaaaaaaaaaaa",20,0 },
+                    new object[] { "2026-01-02","codex","gpt-5","private-session",1,100,0,0,0,"srv-id",false,"bbbbbbbbbbbbbbbb" },
+                    new object[] { "2026-01-03","qoder","auto","credits",1,0,0,0,0 },
+                    new object[] { "2026-02-29","codex","bad","bad",1,999,0,0,0 },
+                    new object[] { "2026-04-02","claude","claude-sonnet-4-6","",2,10,10,0,0 },
+                    new object[] { "2026-07-01","qoder","auto","q",1,5,5,0,0 },
+                    new object[] { "2026-12-30","private-agent","private-model","private-session",1,700,150,50,0,"srv-id",false,"cccccccccccccccc" },
+                    new object[] { "2027-01-01","codex","future","after",1,999,0,0,0 }
+                }
+            };
+            var teaser = AnnualBannerTeaser.Build(final, sample.rows, "srv-id", "Cloud Lab", null);
+            var session = new AnnualSession(sample, final, zone, "srv-id", null, null, null);
+            if (teaser.Tokens != 1000 || teaser.ActiveDays != 2 || session.SelectedScope != "srv-id" ||
+                session.Summary.Total.Tokens != 1000 || session.Summary.HeaviestSession.Tokens != 900 ||
+                !session.ScopeOptions.Select(o => o.Id).SequenceEqual(new[] { "", "local", "srv-id" }))
+                throw new InvalidDataException("Annual source selection");
+            var hidden = session.BuildExportModel();
+            if (hidden.ScopeLabel != "来源 A" || hidden.CostText != null || hidden.TopAgents[0].Label != "其他智能体" ||
+                hidden.TopModels[0].Label != "其他模型" || hidden.Quarters.Last().AgentName != "其他智能体" ||
+                hidden.Markdown().Contains("Cloud Lab") || hidden.Markdown().Contains("云端项目"))
+                throw new InvalidDataException("Annual default anonymization");
+            session.AnonSources = session.AnonProjects = false;
+            session.IncludeCost = true;
+            var shared = session.BuildExportModel();
+            if (shared.ScopeLabel != "Cloud Lab" || shared.CostText == null || !shared.Markdown().Contains("云端项目"))
+                throw new InvalidDataException("Annual public labels");
+            foreach (string secret in new[] { "private-", "login", "secret-host", "srv-id", "cccccccccccccccc" })
+                if (shared.Markdown().Contains(secret) || hidden.Markdown().Contains(secret))
+                    throw new InvalidDataException("Private annual export data");
+            var reserved = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "server" };
+            foreach (string value in new[] { "x/y", @"C:\test", "https://host", "192.0.2.1", "example.com",
+                                              "ab-cd-ef-01-23", "**A**", "a\nb", "a\u202Eb", "[link]", "SERVER" })
+                if (AnnualSummary.SafeName(value, reserved) != null) throw new InvalidDataException("Unsafe label");
+
+            var early = new AnnualSummary(first, sample, zone, "", new HashSet<string> { "codex" }, null, null);
+            var empty = new AnnualSummary(first, sample, zone, "missing", null, null, null);
+            if (early.Total.Tokens != 200 || early.PeakDay.Day != "2026-01-01" ||
+                !empty.IsEmpty || empty.ActiveDays != 0 || empty.TopAgents.Count != 0 || empty.Cache.Delta != null)
+                throw new InvalidDataException("Annual empty or partial year");
+            sample.rows[1][5] = 0;
+            sample.projects.Clear();
+            sample.prices["gpt-5"][0] = 0;
+            if (session.SelectScope("local", end) || !session.SelectScope("local", now) ||
+                session.Summary.Total.Tokens != 130 || !session.SelectScope("", now))
+                throw new InvalidDataException("Annual frozen data or expiry");
+            var s = session.Summary;
+            if (s.Total.Tokens != 1130 || s.Total.Records != 6 || s.ActiveDays != 5 || s.SessionCount != 4 ||
+                s.HeaviestSession.Tokens != 900 || s.PeakMonth != 12 || s.PeakDay.Day != "2026-12-30" ||
+                s.LongestStreak != 2 || s.LongestStreakEnd != "2026-01-02" ||
+                s.MonthlyTokens.Sum() != 1130 || s.WeekdayTokens.Sum() != 1130 ||
+                !s.Quarters.Select(q => q.Tokens).SequenceEqual(new long[] { 200,20,10,900 }) ||
+                s.LocalTokens != 130 || s.RemoteTokens != 1000 || s.AssignedTokens != 1100 ||
+                s.UnassignedTokens != 30 || s.GitProjectCount != 1 || s.Cache.PricedReads != 20 ||
+                s.Cache.Unverified != 50 || !Near(s.Cache.Delta ?? 0, .00003) || !Near(s.Total.Cost, .00128) ||
+                !session.BuildExportModel().TopModels.Any(m => m.Label == "gpt-5"))
+                throw new InvalidDataException("Annual totals or pricing");
+            session.AnonSources = session.AnonProjects = true;
+            session.IncludeCost = false;
+
+            // Verify duplicate unknown agents and private models merge into single public labels.
+            var dupSnap = new Snapshot {
+                today = "2027-01-07",
+                prices = sample.prices,
+                rows = new[] {
+                    new object[] { "2026-05-01","unknown-a","priv-1","s1",1,500,0,0,0 },
+                    new object[] { "2026-05-02","unknown-b","priv-2","s2",1,300,0,0,0 },
+                    new object[] { "2026-05-03","codex","gpt-5","s3",1,200,0,0,0 }
+                }
+            };
+            var dupExport = new AnnualSummary(final, dupSnap, zone, "", null, null, null)
+                .BuildExportModel(true, true, false, n => n.ToString(), v => "$" + v.ToString("0.00"));
+            if (dupExport.TopAgents.Count(a => a.Label == "其他智能体") != 1 ||
+                dupExport.TopAgents.First(a => a.Label == "其他智能体").Tokens != 800 ||
+                dupExport.TopModels.Count(m => m.Label == "其他模型") != 1 ||
+                dupExport.TopModels.First(m => m.Label == "其他模型").Tokens != 800)
+                throw new InvalidDataException("Annual duplicate anonymous label merge");
+            return session;
+        }
+
+        void CheckAnnual()
+        {
+            var session = CheckAnnualData();
+            var now = AnnualWindow.CloseAtUtc.AddSeconds(-1);
+            var area = new System.Drawing.Rectangle(-1366, -120, 1366, 768);
+            foreach (double dpi in new[] { 1.0, 1.25, 1.5, 2.0 })
+            {
+                var bounds = AnnualSummaryWindow.ComputeBounds(area, dpi, dpi);
+                if (bounds.Left < area.Left / dpi || bounds.Right > area.Right / dpi ||
+                    bounds.Top < area.Top / dpi || bounds.Bottom > area.Bottom / dpi ||
+                    bounds.Width > 720 || bounds.Height > 760 ||
+                    Math.Abs(bounds.Left + bounds.Width / 2 - (area.Left + area.Width / 2) / dpi) > 1)
+                    throw new InvalidDataException("Annual window bounds");
+            }
+            var host = new AnnualSummaryWindow(session, Logo, nowUtcProvider: () => now);
+            try
+            {
+                session.StepPage(-1);
+                for (int i = 0; i < 5; i++)
+                {
+                    if (session.Page != i) throw new InvalidDataException("Annual navigation");
+                    host.RenderPageToPng(i, Path.Combine(Root, "..", $"annual-{i+1}-windows.png"));
+                    session.StepPage(1);
+                }
+                if (session.Page != 4) throw new InvalidDataException("Annual page limit");
+                var image = RenderAnnualPosterBitmap(session.BuildExportModel(), Logo);
+                if (image.PixelWidth != 960 || image.PixelHeight != 1200) throw new InvalidDataException("Poster size");
+                string target = Path.Combine(Root, "..", "annual-poster-windows.png");
+                AtomicWritePng(target, image);
+                AtomicWritePng(target, image);
+            }
+            finally { host.Close(); }
+            expanded = false;
+            page = "main";
+            RecomputeAnnualBanner(now);
+            if (!ShowCompactAnnualBanner()) throw new InvalidDataException("Missing annual banner");
+            expanded = true;
+            if (!ShowExpandedAnnualPill() || ShowCompactAnnualBanner()) throw new InvalidDataException("Expanded annual pill");
+            RecheckAnnualWindow(AnnualWindow.CloseAtUtc);
+            if (annualWindow != null || annualTeaser != null || ShowExpandedAnnualPill())
+                throw new InvalidDataException("Expired annual banner");
+        }
+
         int Smoke()
         {
+            nowUtcProvider = () => AnnualWindow.CloseAtUtc;
+            RecomputeAnnualBanner();
             if (!CheckRemoteHealth()) return 75;
             if (!CheckStatus()) return 76;
             if (prefs.zone != "UTC" || !prefs.chinese || !prefs.cost || prefs.fx != 7.25) return 8;
@@ -542,6 +699,7 @@ namespace TokenBar
             capture("project-manager");
             editingProjectId = pGit; Render();
             editingProjectId = null; prefs.projectAliases.Clear(); prefs.pinnedProjects.Clear();
+            CheckAnnual();
             Close(); return 0;
         }
     }

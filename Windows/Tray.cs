@@ -14,6 +14,8 @@ namespace TokenBar
     sealed partial class Dashboard
     {
         readonly DispatcherTimer hover = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(50) };
+        readonly DispatcherTimer annualBoundaryTimer = new DispatcherTimer();
+        bool annualEventsSubscribed;
         DateTime? entered, outside;
         System.Drawing.Point anchor;
         bool preview, closing, menuOpen, above;
@@ -23,9 +25,11 @@ namespace TokenBar
             tray.Icon = System.Drawing.Icon.ExtractAssociatedIcon(Forms.Application.ExecutablePath);
             tray.Text = "TokenBar";
             var menu = new Forms.ContextMenuStrip();
-            menu.Opening += (s, e) => menuOpen = true;
+            var annualItem = new Forms.ToolStripMenuItem("✦ 2026 年度总结", null, (s, e) => OpenAnnualSummaryWindow());
+            menu.Opening += (s, e) => { menuOpen = true; RecomputeAnnualBanner(); annualItem.Visible = annualWindow != null; };
             menu.Closed += (s, e) => menuOpen = false;
             menu.Items.Add("显示看板", null, (s, e) => Popup(false));
+            menu.Items.Add(annualItem);
             menu.Items.Add("设置", null, (s, e) => { Popup(false); page = "settings"; Render(); });
             menu.Items.Add("刷新", null, (s, e) => { _ = RefreshUsage(true); });
             menu.Items.Add("退出", null, (s, e) => Close());
@@ -45,7 +49,48 @@ namespace TokenBar
             hover.Tick += (s, e) => CheckPointer();
             poll.Tick += (s, e) => { _ = RefreshUsage(); };
             poll.Start();
+            annualBoundaryTimer.Tick += (s, e) =>
+            {
+                annualBoundaryTimer.Stop();
+                RecheckAnnualWindow();
+            };
+            if (!annualEventsSubscribed)
+            {
+                Microsoft.Win32.SystemEvents.PowerModeChanged += OnAnnualPowerModeChanged;
+                Microsoft.Win32.SystemEvents.TimeChanged += OnAnnualTimeChanged;
+                annualEventsSubscribed = true;
+            }
+            ScheduleAnnualBoundaryTimer();
             SourceInitialized += (s, e) => ApplyGlass();
+        }
+        void OnAnnualPowerModeChanged(object sender, Microsoft.Win32.PowerModeChangedEventArgs e)
+        {
+            if (e.Mode == Microsoft.Win32.PowerModes.Resume)
+                Dispatcher.BeginInvoke(new Action(() => RecheckAnnualWindow()));
+        }
+        void OnAnnualTimeChanged(object sender, EventArgs e)
+        {
+            Dispatcher.BeginInvoke(new Action(() => RecheckAnnualWindow()));
+        }
+        void UnsubscribeAnnualEvents()
+        {
+            annualBoundaryTimer.Stop();
+            if (!annualEventsSubscribed) return;
+            Microsoft.Win32.SystemEvents.PowerModeChanged -= OnAnnualPowerModeChanged;
+            Microsoft.Win32.SystemEvents.TimeChanged -= OnAnnualTimeChanged;
+            annualEventsSubscribed = false;
+        }
+        void ScheduleAnnualBoundaryTimer()
+        {
+            annualBoundaryTimer.Stop();
+            if (smoke) return;
+            DateTime now = nowUtcProvider();
+            DateTime? next = AnnualWindow.NextBoundaryUtc(now);
+            if (!next.HasValue) return;
+            TimeSpan delay = next.Value - now;
+            if (delay < TimeSpan.FromMilliseconds(50)) delay = TimeSpan.FromMilliseconds(50);
+            annualBoundaryTimer.Interval = delay > TimeSpan.FromDays(20) ? TimeSpan.FromDays(20) : delay;
+            annualBoundaryTimer.Start();
         }
         Badge badge;
         void UpdateTray()
@@ -103,7 +148,8 @@ namespace TokenBar
         {
             if (!onHover && !IsVisible) anchor = Forms.Cursor.Position;
             entered = outside = null; preview = onHover; closing = false; page = "main"; expanded = false;
-            Render(); Show(); Place(427);
+            RecomputeAnnualBanner();
+            Render(); Show(); Place(ShowCompactAnnualBanner() ? 487 : 427);
             if (!onHover) Activate();
             hover.Start();
             motion.BeginAnimation(TranslateTransform.YProperty, null);

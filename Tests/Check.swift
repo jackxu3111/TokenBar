@@ -33,6 +33,7 @@ import SwiftUI
         precondition(Report(rows:[sample],agent:"codex").sum.tokens == 0)
         precondition(Report(rows:[sample],selected:"2025-01-02").sum.tokens == 0)
         let _ = NSApplication.shared
+        try Check.checkAnnualSummary(output: path.deletingLastPathComponent())
         precondition(MenuController.instancesRespond(to: #selector(NSResponder.mouseEntered(with:))))
         precondition(MenuController.instancesRespond(to: #selector(NSResponder.mouseExited(with:))))
         let button = CGRect(x: 900, y: 700, width: 80, height: 24)
@@ -60,6 +61,8 @@ import SwiftUI
         precondition(restored.quote?.rate == 7.1)
         fx.yuan = false
         let store = Store(fx: fx, automatic: false, defaults: defaults)
+        store.nowProvider = { AnnualWindow.closeAt }
+        store.recomputeAnnualBanner()
         store.snapshot = Snapshot(rows: [], prices: [:], warnings: [], aliases: [:], detected: ["qoder"])
         precondition(names["qoder"] == "Qoder CLI" && AgentPicker.icons["qoder"] != nil)
         precondition(store.visibleAgents == ["qoder"] && store.report.daily.isEmpty)
@@ -703,6 +706,8 @@ private extension Check {
         for id in invalid { aliases[id] = "不可用" }
         defaults.set(try JSONEncoder().encode(aliases), forKey: "projectAliases")
         let store = launch()
+        store.nowProvider = { AnnualWindow.closeAt }
+        store.recomputeAnnualBanner()
         store.snapshot = fixture
         store.days = 0
         precondition(store.pinnedProjects == [dir, git, absent])
@@ -915,5 +920,227 @@ private extension Check {
         store.focusProject("")
         await store.refresh()
         precondition(store.projectScope == .unknown && store.report.sum.tokens == 0)
+    }
+}
+
+private extension Check {
+    @MainActor static func checkAnnualSummary(output: URL) throws {
+        let calendar = reportingCalendar(TimeZone(identifier: "Asia/Shanghai")!)
+        let iso = ISO8601DateFormatter()
+        let start = iso.date(from: "2026-12-28T16:00:00Z")!
+        let end = iso.date(from: "2027-01-07T16:00:00Z")!
+        let now = end.addingTimeInterval(-1)
+        func window(_ date: Date, _ today: String? = nil) -> AnnualWindow? {
+            AnnualWindow.active(now: date, snapshotToday: today, calendar: calendar)
+        }
+        precondition(AnnualWindow.nextBoundary(after: start.addingTimeInterval(-1)) == start)
+        precondition(AnnualWindow.nextBoundary(after: start) == end && AnnualWindow.nextBoundary(after: end) == nil)
+        precondition(window(start.addingTimeInterval(-1), "2026-12-30") == nil)
+        precondition(window(end, "2027-01-07") == nil)
+        let first = window(start, "2027-01-01")!
+        precondition(first.daysLeft == 10 && first.endDay == "2026-12-29" && !first.isFinal)
+        let west = reportingCalendar(TimeZone(identifier: "America/Los_Angeles")!)
+        precondition(AnnualWindow.active(now: start, calendar: west)?.endDay == "2026-12-28")
+        precondition(window(now, "2026-12-30")?.endDay == "2026-12-30")
+        precondition(window(start, "invalid")?.endDay == "2026-12-29")
+        precondition(window(iso.date(from: "2026-12-31T16:00:00Z")!)!.isFinal)
+        let final = window(now, "2027-01-07")!
+        precondition(final.daysLeft == 1 && final.closesAt == end && final.endDay == "2026-12-31" && final.isFinal)
+        precondition(AnnualWindow.weekdayIndex(for: "2026-01-01") == 3)
+        precondition(AnnualWindow.parseDay("2026-02-29") == nil)
+        for frame in [NSRect(x: -1366, y: -120, width: 1366, height: 728),
+                      NSRect(x: 150, y: 90, width: 683, height: 384),
+                      NSRect(x: 0, y: 0, width: 1440, height: 900)] {
+            let rect = AnnualSummaryWindowController.windowRect(for: frame)
+            precondition(frame.contains(rect) && rect.width <= 720 && rect.height <= 760)
+            precondition(abs(rect.midX - frame.midX) <= 1 && abs(rect.midY - frame.midY) <= 1)
+        }
+
+        // Mirror Windows Smoke.CheckAnnual with one legacy row and one verified cache row.
+        let rows = try JSONDecoder().decode([Entry].self, from: Data(#"""
+        [
+          ["2025-12-31","codex","gpt-5","before",1,999,0,0,0],
+          ["2026-01-01","codex","gpt-5","private-session",1,60,20,20,0,"local",false,"aaaaaaaaaaaaaaaa",20,0],
+          ["2026-01-02","codex","gpt-5","private-session",1,100,0,0,0,"srv-id",false,"bbbbbbbbbbbbbbbb"],
+          ["2026-01-03","qoder","auto","credits",1,0,0,0,0],
+          ["2026-02-29","codex","bad","bad",1,999,0,0,0],
+          ["2026-04-02","claude","claude-sonnet-4-6","",2,10,10,0,0],
+          ["2026-07-01","qoder","auto","q",1,5,5,0,0],
+          ["2026-12-30","private-agent","private-model","private-session",1,700,150,50,0,"srv-id",false,"cccccccccccccccc"],
+          ["2027-01-01","codex","future","after",1,999,0,0,0]
+        ]
+        """#.utf8))
+        let source = RemoteSource(id: "srv-id", name: "Cloud Lab", kind: "ssh", enabled: true,
+                                  autoSync: false, lastSync: 0, lastError: "", records: 2,
+                                  endpoint: "login@secret-host:22", hasToken: false, port: 22, python: "", identity: "")
+        let prices = ["*":[1.0, 1, 1, 1], "gpt-5":[2.0, 1, 0.5, 1]]
+        let projects = ["aaaaaaaaaaaaaaaa":ProjectInfo(name:"本地项目", kind:"git", code:"aaaa"),
+                        "bbbbbbbbbbbbbbbb":ProjectInfo(name:"secret-host", kind:"dir", code:"bbbb"),
+                        "cccccccccccccccc":ProjectInfo(name:"云端项目", kind:"dir", code:"cccc")]
+        let sample = Snapshot(rows: rows, prices: prices, warnings: [], aliases: [:], detected: ["qoder"],
+                              projects: projects, sources: [source], today: "2027-01-07")
+        let suite = "TokenBar.Annual." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = Store(fx: Exchange(defaults: defaults), automatic: false, defaults: defaults, script: nil)
+        store.nowProvider = { now }
+        store.snapshot = sample
+        store.source = source.id
+        store.recomputeAnnualBanner()
+        precondition(store.panelHeight == 487 && store.showCompactAnnualBanner)
+        precondition(store.annualBannerTeaser?.tokens == 1000 && store.annualBannerTeaser?.activeDays == 2)
+        store.expanded = true
+        precondition(store.panelHeight == 686 && store.showExpandedAnnualPill)
+        store.expanded = false
+        let session = AnnualSession(store: store, window: final)
+        precondition(session.selectedScope == source.id && session.summary.total.tokens == 1000)
+        precondition(session.scopeOptions.map(\.id) == ["", "local", "srv-id"])
+        precondition(session.summary.heaviestSession?.tokens == 900)
+        let hidden = session.exportModel()
+        precondition(hidden.scopeLabel == "来源 A" && hidden.costText == nil)
+        precondition(hidden.topAgents.first?.label == "其他智能体" && hidden.topModels.first?.label == "其他模型")
+        precondition(hidden.quarters.last?.agentName == "其他智能体")
+        precondition(!hidden.markdown().contains("Cloud Lab") && !hidden.markdown().contains("云端项目"))
+        session.anonymousSources = false
+        session.anonymousProjects = false
+        session.includeCost = true
+        let shared = session.exportModel()
+        precondition(shared.scopeLabel == "Cloud Lab" && shared.costText != nil)
+        precondition(shared.markdown().contains("云端项目"))
+        for item in ["private-", "login", "secret-host", "srv-id", "cccccccccccccccc"] {
+            precondition(!shared.markdown().contains(item) && !hidden.markdown().contains(item))
+        }
+        for item in ["x/y", "C:\\test", "https://host", "192.0.2.1", "example.com", "ab-cd-ef-01-23", "**A**",
+                     "a\nb", "a\u{202E}b", "[link]", "SERVER"] {
+            precondition(AnnualSummary.safeName(item, reserved: ["server"]) == nil)
+        }
+        store.nowProvider = { end }
+        store.recomputeAnnualBanner()
+        precondition(store.panelHeight == 427 && store.annualBannerTeaser == nil)
+        precondition(!session.selectScope("local", now: end))
+        store.snapshot.projects.removeAll()
+        store.overrides = ["gpt-5":[0,0,0,0]]
+        store.countStyle = .chinese
+        precondition(session.selectScope("local", now: now) && session.summary.total.tokens == 130)
+        precondition(session.selectScope("", now: now))
+        let summary = session.summary
+        precondition(summary.total.tokens == 1130 && summary.total.requests == 6 && summary.activeDays == 5)
+        precondition(summary.sessionCount == 4 && summary.heaviestSession?.tokens == 900)
+        precondition(summary.peakMonth == 12 && summary.peakDay?.day == "2026-12-30")
+        precondition(summary.longestStreak == 2 && summary.longestStreakEnd == "2026-01-02")
+        precondition(summary.monthlyTokens.reduce(0,+) == 1130 && summary.weekdayTokens.reduce(0,+) == 1130)
+        precondition(summary.quarters.map(\.tokens) == [200,20,10,900])
+        precondition(summary.localTokens == 130 && summary.remoteTokens == 1000)
+        precondition(summary.assignedTokens == 1100 && summary.unassignedTokens == 30 && summary.gitProjectCount == 1)
+        precondition(summary.cache.pricedReads == 20 && summary.cache.unverified == 50)
+        precondition(abs((summary.cache.delta ?? 0) - 0.00003) < 1e-10 && abs(summary.total.cost - 0.00128) < 1e-10)
+        precondition(session.exportModel().shortTokensText == "1.13K")
+        precondition(session.exportModel().topModels.contains { $0.label == "gpt-5" })
+        let early = AnnualSummary(window: first, rows: rows, prices: prices, included: ["codex"])
+        precondition(early.total.tokens == 200 && early.peakDay?.day == "2026-01-01")
+        let empty = AnnualSummary(window: first, rows: rows, prices: prices, sourceScope: "missing")
+        precondition(empty.isEmpty && empty.activeDays == 0 && empty.topAgents.isEmpty && empty.cache.delta == nil)
+        session.anonymousProjects = true
+        session.anonymousSources = true
+        session.includeCost = false
+        session.stepPage(-1)
+        precondition(session.page == 0)
+        for page in 0..<5 {
+            precondition(session.page == page)
+            let view = NSHostingView(rootView: AnnualSummaryView(session: session).background(Color.white))
+            view.appearance = NSAppearance(named: .aqua)
+            view.frame = NSRect(x: 0, y: 0, width: 720, height: 760)
+            view.layoutSubtreeIfNeeded()
+            let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds)!
+            view.cacheDisplay(in: view.bounds, to: bitmap)
+            try bitmap.representation(using: .png, properties: [:])!.write(to: output.appendingPathComponent("annual-\(page+1).png"))
+            session.stepPage(1)
+        }
+        precondition(session.page == 4)
+        let poster = AnnualPosterCard(export: session.exportModel())
+        let png = AnnualPosterRenderer.pngData(for: poster)!
+        let bitmap = NSBitmapImageRep(data: png)!
+        precondition(bitmap.pixelsWide == 960 && bitmap.pixelsHigh == 1200)
+        try png.write(to: output.appendingPathComponent("annual-poster.png"), options: .atomic)
+
+        // Verify duplicate unknown agents and private models merge into single public labels.
+        let dupRows = try JSONDecoder().decode([Entry].self, from: Data(#"""
+        [
+          ["2026-05-01","unknown-a","priv-1","s1",1,500,0,0,0],
+          ["2026-05-02","unknown-b","priv-2","s2",1,300,0,0,0],
+          ["2026-05-03","codex","gpt-5","s3",1,200,0,0,0]
+        ]
+        """#.utf8))
+        let dupSummary = AnnualSummary(window: final, rows: dupRows, prices: prices)
+        let dupExport = dupSummary.exportModel()
+        precondition(dupExport.topAgents.filter { $0.label == "其他智能体" }.count == 1)
+        precondition(dupExport.topAgents.first { $0.label == "其他智能体" }?.tokens == 800)
+        precondition(dupExport.topModels.filter { $0.label == "其他模型" }.count == 1)
+        precondition(dupExport.topModels.first { $0.label == "其他模型" }?.tokens == 800)
+
+        // Verify standalone window controller single-instance reuse and cutoff auto-close.
+        var swipe = AnnualSwipeTracker()
+        precondition(swipe.handle(deltaX: -20, deltaY: 0, phase: .began, momentumPhase: [], hasPreciseDeltas: true) == nil)
+        precondition(swipe.handle(deltaX: -20, deltaY: 0, phase: .changed, momentumPhase: [], hasPreciseDeltas: true) == nil)
+        precondition(swipe.isHorizontalLocked)
+        precondition(swipe.handle(deltaX: -20, deltaY: 0, phase: .changed, momentumPhase: [], hasPreciseDeltas: true) == nil)
+        precondition(swipe.handle(deltaX: -15, deltaY: 0, phase: .changed, momentumPhase: [], hasPreciseDeltas: true) == 1)
+        precondition(swipe.handle(deltaX: -30, deltaY: 0, phase: .changed, momentumPhase: [], hasPreciseDeltas: true) == nil)
+        precondition(swipe.handle(deltaX: -60, deltaY: 0, phase: [], momentumPhase: .changed, hasPreciseDeltas: true) == nil)
+        precondition(swipe.handle(deltaX: 0, deltaY: 0, phase: .ended, momentumPhase: [], hasPreciseDeltas: true) == nil)
+        precondition(!swipe.isHorizontalLocked)
+        precondition(swipe.handle(deltaX: 0, deltaY: 0, phase: .began, momentumPhase: [], hasPreciseDeltas: true) == nil)
+        precondition(swipe.handle(deltaX: 25, deltaY: 2, phase: .changed, momentumPhase: [], hasPreciseDeltas: true) == nil)
+        precondition(swipe.handle(deltaX: 30, deltaY: -1, phase: .changed, momentumPhase: [], hasPreciseDeltas: true) == -1)
+        precondition(swipe.handle(deltaX: 0, deltaY: 0, phase: .ended, momentumPhase: [], hasPreciseDeltas: true) == nil)
+        precondition(swipe.handle(deltaX: -10, deltaY: -40, phase: .changed, momentumPhase: [], hasPreciseDeltas: true) == nil)
+        precondition(!swipe.isHorizontalLocked)
+        precondition(swipe.handle(deltaX: -60, deltaY: -10, phase: .changed, momentumPhase: [], hasPreciseDeltas: true) == nil)
+        precondition(swipe.handle(deltaX: -60, deltaY: 0, phase: .changed, momentumPhase: [], hasPreciseDeltas: false) == nil)
+
+        store.nowProvider = { now }
+        store.source = ""
+        store.snapshot = sample
+        store.recomputeAnnualBanner()
+        let controller = AnnualSummaryWindowController()
+        controller.open(from: store, anchorScreen: nil)
+        precondition(controller.isOpen)
+        let openedSession = controller.session!
+        controller.open(from: store, anchorScreen: nil)
+        precondition(controller.session === openedSession)
+        precondition(!controller.recheckEligibility(now: end) && !controller.isOpen && controller.session == nil)
+
+        // Render active-window compact banner, expanded header pill, and heatmap strip states for visual QA.
+        store.updated = now
+        store.expanded = false
+        precondition(store.panelHeight == 487 && store.showCompactAnnualBanner)
+        let compactView = NSHostingView(rootView: Panel(store: store).background(Color(nsColor: .windowBackgroundColor)))
+        compactView.appearance = NSAppearance(named: .aqua)
+        compactView.frame = NSRect(x: 0, y: 0, width: 564, height: store.panelHeight)
+        compactView.layoutSubtreeIfNeeded()
+        let compactBmp = compactView.bitmapImageRepForCachingDisplay(in: compactView.bounds)!
+        compactView.cacheDisplay(in: compactView.bounds, to: compactBmp)
+        try compactBmp.representation(using: .png, properties: [:])!.write(to: output.appendingPathComponent("annual-compact-banner.png"))
+
+        store.expanded = true
+        precondition(store.panelHeight == 686 && store.showExpandedAnnualPill)
+        let expandedView = NSHostingView(rootView: Panel(store: store).background(Color(nsColor: .windowBackgroundColor)))
+        expandedView.appearance = NSAppearance(named: .aqua)
+        expandedView.frame = NSRect(x: 0, y: 0, width: 564, height: store.panelHeight)
+        expandedView.layoutSubtreeIfNeeded()
+        let expandedBmp = expandedView.bitmapImageRepForCachingDisplay(in: expandedView.bounds)!
+        expandedView.cacheDisplay(in: expandedView.bounds, to: expandedBmp)
+        try expandedBmp.representation(using: .png, properties: [:])!.write(to: output.appendingPathComponent("annual-expanded-pill.png"))
+
+        session.page = 0
+        session.chartMode = 1
+        let heatView = NSHostingView(rootView: AnnualSummaryView(session: session).background(Color.white))
+        heatView.appearance = NSAppearance(named: .aqua)
+        heatView.frame = NSRect(x: 0, y: 0, width: 720, height: 760)
+        heatView.layoutSubtreeIfNeeded()
+        let heatBmp = heatView.bitmapImageRepForCachingDisplay(in: heatView.bounds)!
+        heatView.cacheDisplay(in: heatView.bounds, to: heatBmp)
+        try heatBmp.representation(using: .png, properties: [:])!.write(to: output.appendingPathComponent("annual-1-heatmap.png"))
+        session.chartMode = 0
     }
 }

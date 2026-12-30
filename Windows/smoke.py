@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import tempfile
 
@@ -41,6 +42,9 @@ with tempfile.TemporaryDirectory() as temp:
         (settings / 'options.json').write_text(json.dumps(dict(zone='UTC', chinese='1', cost='1', fx='7.25')))
         (settings / 'prices.json').write_text(json.dumps({'bad': [1], 'valid': [1, 2, 3, 4]}))
         views = ('compact', 'expanded', 'settings', 'zone', 'prices', 'remotes', 'projects', 'project-focus', 'projects-pinned', 'project-manager', 'report', 'cache')
+        annual_sizes = {f'annual-{i}': (720, 760) for i in range(1, 6)}
+        annual_sizes['annual-poster'] = (960, 1200)
+        views += tuple(annual_sizes)
         for name in views:
             (app.parent / (name+'-windows.png')).unlink(missing_ok=True)
         subprocess.run([str(app/'TokenBar.exe'),'--smoke'],check=True,env=env,cwd=app,timeout=60)
@@ -51,6 +55,11 @@ with tempfile.TemporaryDirectory() as temp:
         for name in views:
             image = app.parent / (name+'-windows.png')
             assert image.stat().st_size > 1500, image
+            if name in annual_sizes:
+                with image.open('rb') as stream:
+                    header = stream.read(24)
+                assert header[:8] == b'\x89PNG\r\n\x1a\n' and header[12:16] == b'IHDR', image
+                assert struct.unpack('>II', header[16:24]) == annual_sizes[name], image
     finally:
         shutil.rmtree(project_dir, ignore_errors=True)
     print(f'Windows dashboard read 1,500 synthetic tokens across 1 project and rendered {len(views)} views.')
