@@ -453,12 +453,14 @@ namespace TokenBar
             int index = 0;
             foreach (string key in prefs.order)
             {
+                // Keep synthetic input positive as the number of supported agents grows.
+                long inputScale = (prefs.order.Count - index) * 30000L;
                 for (int d = 0; d < 180; d++)
                 {
                     if ((d + index) % 5 == 0) continue;
                     string pid = (d + index) % 6 == 0 ? "" : index % 3 == 0 ? pDir : pGit;
                     rows.Add(new object[]{Today.AddDays(-d).ToString("yyyy-MM-dd"),key,"demo-model",
-                        "synthetic-0001",10,(12-index)*(d%9+1)*30000,2500,48000,0,"local",false,pid});
+                        "synthetic-0001",10,inputScale * (d % 9 + 1),2500,48000,0,"local",false,pid});
                 }
                 index++;
             }
