@@ -1237,6 +1237,75 @@ class ProjectTest(unittest.TestCase):
             self.assertEqual(snap['rows'], [])
             self.assertEqual(snap['detected'], [])
 
+    def test_pi_family_and_kimi_usage(self):
+        for path in ('.pi/agent/sessions/demo/', '.omp/agent/sessions/demo/', '.openclaw/agents/main/sessions/'):
+            header = dict(type='session', id='private-sid', cwd=str(self.work/'PiDemo'))
+            reply = dict(type='message', id='step', timestamp=1700000000000, message=dict(
+                role='assistant', model='Demo', usage=dict(input=9, output=5, cacheRead=6, cacheWrite=2)))
+            self.write(path+'session.jsonl', '\n'.join(map(json.dumps, [header, reply, reply])))
+        self.write('.kimi/sessions/w/s/wire.jsonl',json.dumps(dict(timestamp=1700000000.11,
+            message=dict(type='StatusUpdate', payload=dict(message_id='step', token_usage=dict(
+                input_other=7, output=3, input_cache_read=2, input_cache_creation=1))))))
+        self.write('.kimi-code/sessions/w/s2/agents/main/wire.jsonl',json.dumps(dict(
+            type='usage.record', time=1700000000000, usageScope='turn', model='kimi/demo',
+            usage=dict(inputOther=3, output=2, inputCacheRead=5, inputCacheCreation=4))))
+        snap = self.run_collect()
+        self.assertEqual(len(snap['rows']), 5)
+        self.assertCountEqual([r[4:9] for r in snap['rows'] if r[1]=='kimi'], [[1,7,3,2,1],[1,3,2,5,4]])
+        for row in snap['rows']:
+            if row[1] != 'kimi':
+                self.assertEqual(row[4:9], [1,9,5,6,2])
+                self.assertEqual(snap['projects'][row[11]]['name'], 'PiDemo')
+        self.assertEqual(len(c._AGENT.export(self.home)['events']), 5)
+
+    def test_muse_frames_and_vibe_cumulative(self):
+        cwd = str(self.work/'Example')
+        meta = dict(payload_type='runtime.session.metadata', payload=dict(record=dict(model_id='Muse',workspace_root=cwd)))
+        event = dict(payload_type='runtime.session', recorded_at=1700000000000123, payload=dict(
+            event=dict(kind='model_completed',usage=dict(input_tokens=90,cached_tokens=30,output_tokens=8,reasoning_tokens=5))))
+        frame = dict(children=[dict(record_json=json.dumps(entry)) for entry in [meta,event]])
+        self.write('.local/share/muse/sessions/2023/11/14/demo/session.jsonl',json.dumps(frame))
+        self.write('.local/share/muse/sessions/2023/11/14/demo/subagent/child/session.jsonl',json.dumps(event))
+        summary = dict(entry=dict(session=dict(id='s',updatedAt=1700000000000,
+            tokenUsage=dict(inputTokens=10,outputTokens=7,cachedInputTokens=3)),
+            metadata=dict(cwd=cwd,active_model='Vibe')))
+        path = self.write('.vibe/logs/session/unified/s/listing-summary.json',json.dumps(summary))
+        self.write('.vibe/logs/session/legacy/meta.json',json.dumps(dict(session_id='s2',start_time='2023-11-14T00:00:00Z',
+            config=dict(active_model='Vibe2'),environment=dict(working_directory=cwd),
+            stats=dict(session_prompt_tokens=15, session_completion_tokens=2, session_cached_tokens=4))))
+        for n in (10, 25):
+            summary['entry']['session']['tokenUsage']['inputTokens'] = n
+            path.write_text(json.dumps(summary))
+            snap = self.run_collect()
+            self.assertEqual(len(snap['rows']), 3)
+            self.assertCountEqual([r[4:9] for r in snap['rows']], [[1,60,8,30,0],[1,n-3,7,3,0],[1,11,2,4,0]])
+            self.assertTrue(all(r[11] and r[0]=='2023-11-14' for r in snap['rows']))
+            self.assertEqual(len(c._AGENT.export(self.home)['events']), 3)
+
+    def test_zcode_minimax_databases(self):
+        z = self.home/'.zcode/cli/db/db.sqlite'
+        m = self.home/'.minimax/v2/sqlite/runtime-state.sqlite'
+        self.execute(z, 'create table session(id,directory)')
+        self.execute(z, 'insert into session values(?,?)', ('s', str(self.work/'Example')))
+        self.execute(z, '''create table model_usage(session_id,id,completed_at,model_id,input_tokens,
+            output_tokens,reasoning_tokens,cache_read_input_tokens,cache_creation_input_tokens,computed_total_tokens,status)''')
+        self.execute(z, """insert into model_usage values ('s','a',1700000000000,'model',1,2,3,4,5,15,'completed'),
+            ('s','b',1700000000000,'model',1,2,1,4,5,12,'completed'), ('s','c',1700000000000,'model',1,2,1,4,5,12,'error')""")
+        self.execute(m, 'create table local_runtime_sessions(session_id,workspace_dir)')
+        self.execute(m, 'insert into local_runtime_sessions values(?,?)', ('ss', str(self.work/'Example')))
+        self.execute(m, '''create table local_runtime_token_usage(session_id,id,ts,model,input_tokens,output_tokens,
+            reasoning_tokens,cache_read_tokens,cache_write_tokens)''')
+        self.execute(m, "insert into local_runtime_token_usage values('ss',1,1700000000000,'mini',3,2,1,4,3)")
+        for _ in range(2):
+            snap = self.run_collect()
+            self.assertEqual(snap['detected'], ['minimax-code', 'zcode'])
+            self.assertEqual({r[1]:r[4:9] for r in snap['rows']}, {'zcode':[2,2,7,8,10], 'minimax-code':[1,3,3,4,3]})
+            self.assertTrue(all(r[11] for r in snap['rows']))
+        payload = c._AGENT.export(self.home)
+        self.assertEqual(len(payload['events']), 3)
+        self.assertNotIn('Example', json.dumps(payload))
+        self.assertFalse(c._AGENT.export(self.home, since=1700000350)['events'])
+
     def test_cross_agent_git_and_privacy(self):
         repo = self.work / 'Repo'
         url = 'https://user:private-credential@github.com/Owner/Repo.git?secret#frag'

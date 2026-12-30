@@ -36,7 +36,9 @@ namespace TokenBar
         internal static readonly Dictionary<string, string> Names = new Dictionary<string, string> {
             {"claude","Claude Code"},{"codex","Codex"},{"grokbuild","Grok Build"},{"opencode","OpenCode"},
             {"agy","Antigravity"},{"copilot","GitHub Copilot"},{"codebuddy","CodeBuddy"},{"workbuddy","WorkBuddy"},
-            {"qoder","Qoder CLI"},{"gemini","Gemini CLI"},{"claude-desktop","Claude Desktop"},{"zcode","ZCode"}
+            {"qoder","Qoder CLI"},{"gemini","Gemini CLI"},{"claude-desktop","Claude Desktop"},{"zcode","ZCode"},
+            {"minimax-code","MiniMax Code"},{"muse","Muse"},{"mistral-vibe","Mistral Vibe"},{"kimi","Kimi"},
+            {"pi","Pi"},{"omp","OMP"},{"openclaw","OpenClaw"}
         };
         static string NameOf(string key) => Names.TryGetValue(key, out var value) ? value : key;
         static string Root => AppDomain.CurrentDomain.BaseDirectory;

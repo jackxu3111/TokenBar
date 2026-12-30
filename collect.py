@@ -372,7 +372,7 @@ def scan(db, cut, pending, extra_agy=_UNSET, warnings_set=None):
         t = stamp(when)
         if t <= cut.get(app, 0) or not any(nums):
             return None
-        return (digest(f'{app}:{session}:{key}'), t, app, normalize(model),
+        return (_AGENT.event_id(app, session, key), t, app, normalize(model),
                 digest(str(session)), *[int(n or 0) for n in nums])
 
     prev_state = {}
@@ -424,7 +424,16 @@ def scan(db, cut, pending, extra_agy=_UNSET, warnings_set=None):
             bad_count = 0
             pending_tail = False
 
-            if app == 'grokbuild':
+            if app in _AGENT.SESSION_APPS:
+                def add_event(*args):
+                    row = format_row(*args)
+                    if row:
+                        file_tail.append(row)
+                try:
+                    bad_count = _AGENT.read_session(app, path, raw, add_event)
+                except (ValueError, TypeError, AttributeError, KeyError, OverflowError):
+                    bad_count += 1
+            elif app == 'grokbuild':
                 try:
                     data = json.loads(raw)
                     for turn in data['turns']:
@@ -483,6 +492,20 @@ def scan(db, cut, pending, extra_agy=_UNSET, warnings_set=None):
                 tail=file_tail, legacy_add=legacy_add, legacy_del=legacy_del, cache_checks=cache_checks,
             ))
         except (OSError, ValueError, KeyError, TypeError):
+            warn.add(app)
+    for app, path, sql in _AGENT.usage_databases(HOME):
+        try:
+            with closing(readonly(path)) as source:
+                cursor = source.execute(sql, (cut.get(app, 0) * 1000,))
+                detected.add(app)
+                for item in cursor:
+                    try:
+                        row = format_row(app, *_AGENT.database_event(app, item))
+                        if row:
+                            pending['tail'].append(row)
+                    except (ValueError, TypeError, AttributeError, OverflowError):
+                        warn.add(app)
+        except (sqlite3.Error, OSError):
             warn.add(app)
     if OC.exists():
         try:
@@ -1005,7 +1028,8 @@ def snapshot(db, zone, labels):
     meta = observed = None
     try:
         projects = load_projects()
-        meta = projects.Metadata(db, HOME, OC, labels, run_warnings, extra_agy=extra_agy)
+        meta = projects.Metadata(db, HOME, OC, labels, run_warnings, extra_agy=extra_agy,
+                                 extra_sources=projects.extra_sources(HOME, _AGENT))
     except Exception:
         run_warnings.add('项目元数据不可用')
 

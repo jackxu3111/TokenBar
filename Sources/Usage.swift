@@ -356,7 +356,13 @@ enum CountStyle: String {
     }
 }
 
-let names = ["codex":"Codex","agy":"Antigravity","opencode":"OpenCode","claude":"Claude Code","copilot":"GitHub Copilot","codebuddy":"CodeBuddy","grokbuild":"Grok Build","gemini":"Gemini CLI","workbuddy":"WorkBuddy","qoder":"Qoder CLI","claude-desktop":"Claude Desktop","zcode":"ZCode"]
+let names = [
+    "codex":"Codex", "agy":"Antigravity", "opencode":"OpenCode", "claude":"Claude Code",
+    "copilot":"GitHub Copilot", "codebuddy":"CodeBuddy", "grokbuild":"Grok Build", "gemini":"Gemini CLI",
+    "workbuddy":"WorkBuddy", "qoder":"Qoder CLI", "claude-desktop":"Claude Desktop", "zcode":"ZCode",
+    "pi":"Pi", "omp":"OMP", "openclaw":"OpenClaw", "kimi":"Kimi", "minimax-code":"MiniMax Code",
+    "muse":"Muse", "mistral-vibe":"Mistral Vibe"
+]
 
 func reportingCalendar(_ zone: TimeZone) -> Calendar {
     var calendar = Calendar(identifier: .gregorian)

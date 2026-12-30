@@ -10,7 +10,7 @@ TokenBar 通过统一的 **远程来源（Remote Sources）** 接口接入任意
 - 本机连接配置保存在本地 `usage.sqlite` 以便同步。通用快照仅展示 HTTP 协议、主机与端口或 SSH 主机，以及归类后的同步错误。完整地址、远程 Python 命令和私钥路径在编辑时按需读取，读取成功后才能测试或保存。
 - HTTP Bearer 令牌**不以明文存入 `usage.sqlite`**：macOS 存入系统钥匙串（Keychain），Windows 使用 DPAPI 加密后写入独立文件 `remote_secrets.json`（Linux 使用 `0600` 权限的 `remote_secrets.json`），并与来源 origin 强绑定。
 - 同步后的记录缓存在本机 `usage.sqlite` 中。服务器关机或断网时仍可查看历史，切换统计时区也能离线重新换日。
-- 远程来源默认以 `remote_agent.py` 导出（纯 Python 3.9+ 标准库，零第三方依赖），同步支持 Claude Code、Codex、OpenCode、Antigravity、Gemini CLI、GitHub Copilot、CodeBuddy、WorkBuddy、Qoder CLI（国内版和国际版）与 Grok Build。
+- 远程来源默认以 `remote_agent.py` 导出（纯 Python 3.9+ 标准库，零第三方依赖），同步支持 Claude Code、Codex、OpenCode、Antigravity、Gemini CLI、GitHub Copilot、CodeBuddy、WorkBuddy、Qoder CLI（国内版和国际版）、Grok Build、ZCode CLI、MiniMax Code、Muse、Mistral Vibe、Pi、OMP、OpenClaw 和 Kimi。
 - 若服务器上存在额外 Antigravity 日志目录，可通过环境变量 `TOKENBAR_AGY_DIR` 指定本机绝对路径（不支持网络路径或 `sources.json`）。
 
 ---

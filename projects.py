@@ -427,6 +427,55 @@ create table if not exists cc_confirmed_shards(date,bucket_key,tier,pid,cnt,i,o,
 """
 
 
+def pi_log(path, deadline):
+    for obj in json_lines(path, deadline, (b'"cwd"',)):
+        if obj.get('type') == 'session' and obj.get('cwd'):
+            yield obj.get('id') or path.stem, obj['cwd'], '', None, ()
+            return
+
+
+def zcode_sessions(path, deadline):
+    for sid, cwd in read_db(path, 'select id,directory from session'):
+        if cwd:
+            yield sid, cwd, '', None, ()
+
+
+def minimax_sessions(path, deadline):
+    for sid, cwd in read_db(path, 'select session_id,workspace_dir from local_runtime_sessions'):
+        if cwd:
+            yield sid, cwd, '', None, ()
+
+
+def extra_sources(home, agent):
+    def muse_log(path, deadline):
+        markers = (b'runtime.session.metadata', b'runtime.session.route_facts')
+        for obj in json_lines(path, deadline, markers):
+            for entry in agent.muse_records(obj):
+                kind = entry.get('payload_type')
+                if kind in ('runtime.session.metadata', 'runtime.session.route_facts'):
+                    info = entry['payload']['record']
+                    cwd = info.get('workspace_root') or info.get('cwd')
+                    if cwd:
+                        yield agent.muse_session(path), cwd, '', None, ()
+                        return
+
+    def vibe_log(path, deadline):
+        sid, _, _, cwd, *_ = agent.vibe_summary(json.loads(path.read_bytes()))
+        if cwd:
+            yield sid, cwd, '', None, ()
+
+    readers = {'muse': muse_log, 'mistral-vibe': vibe_log}
+    for app, pattern in agent.SESSION_LOGS:
+        reader = pi_log if app in agent.PI_AGENTS else readers.get(app)
+        if reader:
+            for path in sorted(home.glob(pattern)):
+                if not path.is_symlink() and path.is_file():
+                    yield app, path, reader
+    db_readers = {'zcode': zcode_sessions, 'minimax-code': minimax_sessions}
+    for app, path, _ in agent.usage_databases(home):
+        yield app, path, db_readers[app]
+
+
 def sources(home, oc, extra_agy=None):
     if oc.exists():
         yield 'opencode', oc, opencode
@@ -456,7 +505,7 @@ def sources(home, oc, extra_agy=None):
 
 
 class Metadata:
-    def __init__(self, db, home, oc, labels, warnings, extra_agy=None, archive=None):
+    def __init__(self, db, home, oc, labels, warnings, extra_agy=None, archive=None, extra_sources=()):
         db.executescript(SCHEMA)
         with db:
             db.execute("insert or ignore into project_kv values('pid_secret',?)", (os.urandom(32),))
@@ -528,6 +577,7 @@ class Metadata:
                             and cached[archive_key][0][2] == archive['usage_sig']):
                         active_archive_key = archive_key
         candidates = list(sources(home, oc, extra_agy=extra_agy))
+        candidates.extend(extra_sources)
         if candidates:
             # Carry a hashed cursor past oversized or locked inputs, including in privacy mode.
             saved = db.execute("select value from project_kv where key='label_cursor'").fetchone()

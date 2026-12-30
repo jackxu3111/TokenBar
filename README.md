@@ -59,6 +59,15 @@ macOS 菜单栏本机用量看板。悬停在菜单栏水晶代币或用量数�
 
 打开「设置 → 统计智能体 → 工具目录」，可搜索工具和命令。命令表对应 Orca 1.4.326 的 47 项预设，包括运行模式和地区版本。TokenBar 只检查 PATH 与常用安装目录里的可执行文件。自定义命令、插件、登录状态和实际可用性需在 CLI 内确认。只有受支持的日志和用量记录会进入主看板。
 
+| 工具 | 默认数据源与统计口径 |
+| --- | --- |
+| ZCode CLI | `~/.zcode/cli/db/db.sqlite` 的已完成模型请求，按记录总量核对推理输出 |
+| MiniMax Code | `~/.minimax/v2/sqlite/runtime-state.sqlite` 的独立 Token 用量表 |
+| Muse | `~/.local/share/muse/sessions/` 的模型完成事件，包含子智能体 |
+| Mistral Vibe | `~/.vibe/logs/session/` 内的旧版 `meta.json` 和新版 `unified/*/listing-summary.json`，每个会话保留一条累计记录，跨日用量归到摘要最近更新时间，旧版使用结束或开始时间 |
+| Pi、OMP、OpenClaw | `~/.pi/agent/sessions/`、`~/.omp/agent/sessions/`、`~/.openclaw/agents/*/sessions/` 中带 usage 的助手消息 |
+| Kimi | `~/.kimi/sessions/` 和 `~/.kimi-code/sessions/` 中的 wire.jsonl，分别按步骤和轮次统计 |
+
 ## 缓存价格差估算
 
 展开用量明细，点击「缓存价格差估算」。统计跟随看板的日期、来源、智能体和项目筛选。读写分项分别显示全部 Token、可计价 Token 和估算差额，点击「返回排行」回到原分组。
@@ -138,7 +147,7 @@ exec /usr/bin/python3 -ISB "$HOME/Applications/TokenBar.app/Contents/Resources/c
 原始对话留在本机，统计缓存中包含模型、哈希标识及用量。分享截图时请留意项目名称、用量和会话信息。不要将数据库、日志、凭据或个人配置提交到仓库。
 
 只读使用 ~/.cc-switch/cc-switch.db 的历史汇总、未归档记录与价格表，并在 ~/Library/Application Support/TokenBar/usage.sqlite（Windows 为 `%LOCALAPPDATA%\TokenBar\usage.sqlite`）缓存统计结果、匿名标识与项目归属旁表。`project_labels` 旁表默认只缓存清理后的单级项目短名和类型（Git 仓库 / 工作目录），不写入完整路径、父目录段、用户名、仓库 URL 或对话正文。「设置 → 项目管理」底部「记住自动识别的目录名」选择「不保留并清除」会立即删除该表已缓存的短名并停止写入（本次运行仅在内存中延续已读到的短名，重启后不保留），分组用的匿名项目哈希标识不受影响。自定义名称与置顶顺序只存本地偏好，不写入 `usage.sqlite`。项目归属依赖近期日志中的目录线索，本版不做压缩归档（如 `.zst`）全历史回填或云端项目重导。macOS 自定义价和偏好保存在 `org.tokenbar.TokenBar` 的 UserDefaults 中。自构建号 3 起使用新 Bundle ID，从早期预览版升级时请重新设置偏好（含「记住自动识别的目录名」开关）、登录项、自定义名称、置顶顺序和自定义价。原有用量数据库路径不变。不复制对话正文。首次导入后可退出 CC Switch。
-按来源取历史最新时间作为分界，增量读取 Codex token_usage_record、Claude Code、OpenCode session_message、Antigravity transcript_full、CodeBuddy、Copilot、Grok usage.json、Gemini CLI 和兼容格式的 WorkBuddy。Claude Desktop 和 ZCode 仅有导入数据。无用量字段、已删除且未归档、云端或其他格式的会话无法还原。晚到的旧时间戳、同秒记录或软件格式变化可能导致遗漏。有时间戳的数据按所选统计时区换日，旧日汇总保留原始日期。
+按来源取历史最新时间作为分界，增量读取 Codex token_usage_record、Claude Code、OpenCode session_message、Antigravity transcript_full、CodeBuddy、Copilot、Grok usage.json、Gemini CLI、WorkBuddy、Qoder CLI 和上表列出的兼容格式。Claude Desktop 仅有导入数据。无用量字段、已删除且未归档、云端或其他格式的会话无法还原。晚到的旧时间戳、同秒记录或软件格式变化可能导致遗漏。有时间戳的数据按所选统计时区换日，旧日汇总保留原始日期。
 
 ## 图标
 

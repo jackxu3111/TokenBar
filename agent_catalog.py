@@ -57,10 +57,10 @@ COMMANDS = {
 }
 
 TOKEN_APPS = {
-    'Claude Code': 'claude', 'CodeBuddy': 'codebuddy', 'Codex': 'codex',
-    'OpenCode': 'opencode',
-    'Qoder CLI': 'qoder', 'Qoder CLI China': 'qoder', 'Gemini CLI': 'gemini',
-    'Antigravity': 'agy',
+    'Claude Code': 'claude', 'CodeBuddy': 'codebuddy', 'Codex': 'codex', 'Muse': 'muse',
+    'ZCode': 'zcode', 'OpenCode': 'opencode', 'MiniMax Code': 'minimax-code', 'Pi': 'pi',
+    'OMP': 'omp', 'Qoder CLI': 'qoder', 'Qoder CLI China': 'qoder', 'Gemini CLI': 'gemini',
+    'Antigravity': 'agy', 'Kimi': 'kimi', 'Mistral Vibe': 'mistral-vibe', 'OpenClaw': 'openclaw',
     'GitHub Copilot': 'copilot', 'Grok': 'grokbuild',
 }
 

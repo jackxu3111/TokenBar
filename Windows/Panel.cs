@@ -81,7 +81,12 @@ namespace TokenBar
         {
             if (!Names.ContainsKey(key) && key != "TokenBar") return new TextBlock { Text = "◈", Foreground = Blue, HorizontalAlignment = HorizontalAlignment.Center };
             if (!images.TryGetValue(key, out var image))
-                images[key] = image = new BitmapImage(new Uri(Path.Combine(Root, "Icons", key + ".png")));
+            {
+                string iconPath = Path.Combine(Root, "Icons", key + ".png");
+                if (!File.Exists(iconPath))
+                    return new TextBlock { Text = "◈", Foreground = Blue, FontSize = Math.Max(11, size * 0.72), HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
+                images[key] = image = new BitmapImage(new Uri(iconPath));
+            }
             var icon = new Image { Source = image, Width = size, Height = size, Stretch = Stretch.Uniform };
             if (key != "claude") return icon;
             var stack = new Grid { Width = size, Height = size };

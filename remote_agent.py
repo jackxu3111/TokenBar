@@ -5,6 +5,7 @@ usernames, hostnames, or credentials — only pseudonymous hashes and token coun
 """
 import argparse
 import collections
+from contextlib import closing
 import datetime as dt
 import gzip
 import hashlib
@@ -26,6 +27,9 @@ MODEL_RE = re.compile(r'^[\w./:@+\-]{1,140}$')
 TOKEN_RE = re.compile(r'^[\x21-\x7e]{1,512}$')
 UUID_RE = re.compile(r'([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})$')
 LINE_MARKERS = {
+    'muse': (b'model_completed', b'runtime.session.metadata', b'run.model.configured',
+             b'runtime.model_reconfigure.completed', b'runtime.session.route_facts'),
+    'kimi': (b'StatusUpdate', b'usage.record'),
     'claude': (b'"usage"', b'\\u0075'),
     'qoder': (b'"usage"', b'\\u0075'),
     'codebuddy': (b'"usage"', b'\\u0075'),
@@ -416,6 +420,203 @@ def readonly(path):
     return sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=2)
 
 
+USAGE_DATABASES = {
+    'zcode': ('.zcode/cli/db/db.sqlite', """
+        select session_id,id,completed_at,model_id,input_tokens,output_tokens,reasoning_tokens,
+               cache_read_input_tokens,cache_creation_input_tokens,computed_total_tokens
+        from model_usage where status='completed' and completed_at>=?"""),
+    'minimax-code': ('.minimax/v2/sqlite/runtime-state.sqlite', """
+        select session_id,id,ts,model,input_tokens,output_tokens,reasoning_tokens,
+               cache_read_tokens,cache_write_tokens,null from local_runtime_token_usage where ts>=?"""),
+}
+
+
+def usage_databases(home):
+    for app, (relative, sql) in USAGE_DATABASES.items():
+        path = home / relative
+        if path.is_file() and not path.is_symlink():
+            yield app, path, sql
+
+
+def database_event(app, row):
+    sid, key, when, model, *counts, total = row
+    inp, out, reasoning, read, write = map(valid_int, counts)
+    if app == 'minimax-code':
+        # MiniMax Code stores the Pi usage fields separately.
+        out = valid_int(out + reasoning)
+    elif total:
+        # ZCode versions may fold reasoning into output. Use the recorded total.
+        if total == inp + out + reasoning + read + write:
+            out = valid_int(out + reasoning)
+        elif total != inp + out + read + write:
+            raise ValueError('inconsistent ZCode total')
+    if not isinstance(sid, str) or not sid or key is None or not 0 < stamp(when) < MAX_TIME:
+        raise ValueError('invalid usage row')
+    return when, sid, key, model, inp, out, read, write
+
+
+PI_AGENTS = ('pi', 'omp', 'openclaw')
+SESSION_LOGS = (
+    ('pi', '.pi/agent/sessions/**/*.jsonl'),
+    ('omp', '.omp/agent/sessions/**/*.jsonl'),
+    ('openclaw', '.openclaw/agents/*/sessions/*.jsonl'),
+    ('muse', '.local/share/muse/sessions/????/??/??/*/**/session.jsonl'),
+    ('mistral-vibe', '.vibe/logs/session/*/meta.json'),
+    ('mistral-vibe', '.vibe/logs/session/*/agents/*/meta.json'),
+    ('mistral-vibe', '.vibe/logs/session/unified/*/listing-summary.json'),
+    ('kimi', '.kimi/sessions/*/*/wire.jsonl'),
+    ('kimi', '.kimi-code/sessions/*/*/agents/*/wire.jsonl'),
+)
+SESSION_APPS = {app for app, _ in SESSION_LOGS}
+
+
+def muse_records(obj):
+    if not isinstance(obj.get('children'), list):
+        yield obj
+        return
+    for child in obj['children']:
+        if not isinstance(child, dict):
+            continue
+        item = child.get('record_json')
+        if isinstance(item, str):
+            try:
+                item = json.loads(item)
+            except ValueError:
+                continue
+        if isinstance(item, dict):
+            yield item
+
+
+def vibe_summary(obj):
+    if 'entry' in obj:
+        entry = obj['entry']
+        session = entry['session']
+        meta = entry['metadata']
+        usage = session.get('tokenUsage') or {}
+        return (session['id'], session['updatedAt'], meta.get('active_model'), meta.get('cwd'),
+                usage.get('inputTokens'), usage.get('outputTokens'), usage.get('cachedInputTokens'))
+    usage = obj.get('stats') or {}
+    config = obj.get('config') or {}
+    return (obj['session_id'], obj.get('end_time') or obj.get('start_time'), config.get('active_model'),
+            (obj.get('environment') or {}).get('working_directory'), usage.get('session_prompt_tokens'),
+            usage.get('session_completion_tokens'), usage.get('session_cached_tokens'))
+
+
+def muse_session(path):
+    folder = path.parent
+    while folder.parent.name == 'subagent':
+        folder = folder.parent.parent
+    return folder.name
+
+
+def kimi_event(obj, path):
+    msg = obj.get('message') or {}
+    if msg.get('type') == 'StatusUpdate':
+        payload = msg['payload']
+        usage = payload.get('token_usage')
+        if not usage:
+            return None
+        fields = ('input_other', 'output', 'input_cache_read', 'input_cache_creation')
+        key = payload.get('message_id') or obj['timestamp']
+        return (obj['timestamp'], path.parent.name, key, payload.get('model'),
+                *(valid_int(usage.get(k)) for k in fields))
+    if obj.get('type') == 'usage.record' and obj.get('usageScope') == 'turn':
+        usage = obj['usage']
+        fields = ('inputOther', 'output', 'inputCacheRead', 'inputCacheCreation')
+        key = (path.parent.name, obj.get('turnId') or obj['time'])
+        return (obj['time'], path.parents[2].name, key, obj.get('model'),
+                *(valid_int(usage.get(k)) for k in fields))
+    return None
+
+
+def session_events(app, path, raw):
+    """Yield one usage event at a time, retaining context only within this log."""
+    if app == 'mistral-vibe':
+        sid, when, model, _, inp, out, read = vibe_summary(json.loads(raw))
+        inp, out, read = map(valid_int, (inp, out, read))
+        if read > inp:
+            raise ValueError('invalid cached input')
+        if sid and (inp or out):
+            # The snapshot is cumulative. Replace the previous value for this session.
+            yield when, sid, 'summary', model, inp - read, out, read, 0
+        return
+    sid = path.stem if app in PI_AGENTS else path.parent.name
+    if app == 'muse':
+        sid = muse_session(path)
+    model = None
+    for line in raw.splitlines(keepends=True):
+        if not should_parse_jsonl_line(app, line):
+            continue
+        try:
+            obj = json.loads(line)
+        except (ValueError, RecursionError):
+            if line.endswith((b'\r', b'\n')):
+                yield None
+            continue
+        try:
+            if not isinstance(obj, dict):
+                continue
+            if app in PI_AGENTS:
+                if obj.get('type') == 'session':
+                    sid = obj.get('id') or sid
+                    continue
+                msg = obj.get('message') or {}
+                if obj.get('type') != 'message' or msg.get('role') != 'assistant' or not msg.get('usage'):
+                    continue
+                usage = msg['usage']
+                when = obj.get('timestamp') or msg.get('timestamp')
+                key = obj.get('id') or msg.get('id') or when
+                yield (when, sid, key, msg.get('model'),
+                       *(valid_int(usage.get(k)) for k in ('input', 'output', 'cacheRead', 'cacheWrite')))
+            elif app == 'kimi':
+                item = kimi_event(obj, path)
+                if item:
+                    yield item
+            elif app == 'muse':
+                for entry in muse_records(obj):
+                    payload = entry.get('payload') or {}
+                    info = payload.get('record') or {}
+                    kind = entry.get('payload_type')
+                    if kind in ('runtime.session.metadata', 'run.model.configured'):
+                        model = info.get('model_id') or model
+                    elif kind == 'runtime.model_reconfigure.completed':
+                        model = (info.get('effective') or {}).get('model_id') or model
+                    event = payload.get('event') or {}
+                    if kind != 'runtime.session' or event.get('kind') != 'model_completed':
+                        continue
+                    usage = event.get('usage') or {}
+                    inp = valid_int(usage.get('input_tokens'))
+                    out = valid_int(usage.get('output_tokens'))
+                    read = min(inp, valid_int(usage.get('cached_tokens') or usage.get('cache_read_tokens')))
+                    micros = entry['recorded_at']
+                    key = (micros, inp, out, read)
+                    yield micros // 1000000, sid, key, event.get('model') or model, inp - read, out, read, 0
+        except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
+            yield None
+
+
+def read_session(app, path, raw, record):
+    errors = 0
+    for item in session_events(app, path, raw):
+        try:
+            if not item:
+                raise ValueError('invalid session event')
+            when, sid, key, model, *counts = item
+            if not isinstance(sid, str) or not sid or not key or not 0 < stamp(when) < MAX_TIME:
+                raise ValueError('invalid session event')
+            record(app, when, sid, key, model, *counts)
+        except (ValueError, TypeError, AttributeError, OverflowError, OSError):
+            errors += 1
+    return errors
+
+
+def event_id(app, session, key):
+    # A Muse fork replays the original completion with its original microsecond timestamp.
+    if app == 'muse':
+        return digest(f'muse:{key}')
+    return digest(f'{app}:{session}:{key}')
+
+
 def parse_event(app, x, path):
     kind = x.get('type')
     when = x.get('timestamp')
@@ -529,7 +730,7 @@ def parse_event(app, x, path):
     return None
 
 
-LOG_PATTERNS = (
+LOG_PATTERNS = SESSION_LOGS + (
     ('codex', '.codex/*sessions/**/*.jsonl'),
     ('claude', '.claude/projects/**/*.jsonl'),
     ('codebuddy', '.codebuddy/projects/**/*.jsonl'),
@@ -617,17 +818,19 @@ def export(home, since=0):
         ]
         if not any(nums):
             return
-        event_id = digest(f'{app}:{session}:{key}')
+        key_id = event_id(app, session, key)
         row = [t, digest(session), model_name, nums[0], nums[1], nums[2], nums[3], app]
         counts[app + '_fragments'] += 1
-        if event_id not in records or t >= records[event_id][0]:
-            records[event_id] = row
+        if key_id not in records or t >= records[key_id][0]:
+            records[key_id] = row
 
     for app, path in iter_files(home):
         counts[app + '_files'] += 1
         try:
             raw_bytes = path.read_bytes()
-            if app == 'grokbuild':
+            if app in SESSION_APPS:
+                counts[app + '_invalid'] += read_session(app, path, raw_bytes, record)
+            elif app == 'grokbuild':
                 data = json.loads(raw_bytes)
                 sid = data['sessionId']
                 for turn in data.get('turns') or []:
@@ -695,7 +898,19 @@ def export(home, since=0):
                                 record(app, *item)
                         except (json.JSONDecodeError, UnicodeDecodeError, KeyError, ValueError, TypeError, AttributeError):
                             counts[app + '_invalid'] += 1
-        except (OSError, ValueError, KeyError, TypeError):
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError):
+            counts[app + '_invalid'] += 1
+
+    for app, path, sql in usage_databases(home):
+        counts[app + '_files'] += 1
+        try:
+            with closing(readonly(path)) as db:
+                for row in db.execute(sql, (cutoff * 1000,)):
+                    try:
+                        record(app, *database_event(app, row))
+                    except (ValueError, TypeError, AttributeError, OverflowError):
+                        counts[app + '_invalid'] += 1
+        except (sqlite3.Error, OSError):
             counts[app + '_invalid'] += 1
 
     for oc_path in opencode_paths(home):
