@@ -22,8 +22,8 @@ namespace TokenBar
                 rows = new[]
                 {
                     new object[] { "2026-03-01", "codex", "variant", "private", 1, 9000000, 0, 0, 0 },
-                    new object[] { "2026-03-02", "codex", "variant", "private", 1, 1000000, 0, 0, 0 },
-                    new object[] { "2026-03-08", "codex", "variant", "private", 1, 1000000, 500000, 100000, 50000 },
+                    new object[] { "2026-03-02", "codex", "variant", "private", 1, 1000000, 0, 0, 0, "local", false, "aaaa110000000001" },
+                    new object[] { "2026-03-08", "codex", "variant", "private", 1, 1000000, 500000, 100000, 50000, "local", false, "aaaa110000000001" },
                     new object[] { "2026-03-08", "claude", "other", "private", 1, 7, 0, 0, 0 },
                     new object[] { "2026-03-08", "codex", "variant", "private", 1, 100000, 0, 0, 0, "private-remote" },
                     new object[] { "2026-03-09", "codex", "variant", "private", 1, 9000000, 0, 0, 0 }
@@ -32,6 +32,7 @@ namespace TokenBar
             var prices = new Dictionary<string, double[]> { { "base", new[] { 2d, 4d, 1d, 6d } } };
             var updated = new DateTime(2026, 3, 8, 15, 30, 0, DateTimeKind.Utc);
             var agents = new HashSet<string> { "codex" };
+            if (!CheckDigest(sample, agents, prices)) return false;
             string path = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N") + ".json");
             try
             {
@@ -53,6 +54,52 @@ namespace TokenBar
                 return Convert.ToInt64(monday["week_tokens"]) == 9000000 && Convert.ToInt64(monday["today_tokens"]) == 9000000;
             }
             finally { File.Delete(path); }
+        }
+
+        static bool CheckDigest(Snapshot sample, HashSet<string> agents, Dictionary<string, double[]> prices)
+        {
+            const string pid = "aaaa110000000001";
+            var aliases = new Dictionary<string, string> { { pid, "演示项目" } };
+            sample.projects = new Dictionary<string, ProjectInfo> { { pid, new ProjectInfo { name = "private" } } };
+            sample.sources = new[]
+            {
+                new RemoteSource { id = "private-remote", name = "开发机", kind = "ssh", enabled = true,
+                                   last_error = "private", endpoint = "dev@private", identity = "/private" }
+            };
+            UsageDigest Digest(ReportPeriod period, string origin = "") =>
+                new UsageDigest(period, sample, "Asia/Shanghai", origin, agents, prices, aliases);
+            var digest = Digest(ReportPeriod.ThisWeek);
+            string expected = String.Join("\n", new[]
+            {
+                "# AI 用量周报", "", "2026-03-02 至 2026-03-08（Asia/Shanghai）", "",
+                "- 总用量 · 2,750,000 Token", "- 活跃天数 · 2 天", "- 涉及项目 · 1 个", "",
+                "## 项目分布", "", "- 项目 A · 2,650,000 Token", "- 未归类 · 100,000 Token", "",
+                "## 来源分布", "", "- 来源 A · 2,650,000 Token", "- 来源 B · 100,000 Token"
+            });
+            if (digest.Markdown() != expected) return false;
+            if (!Digest(ReportPeriod.ThisWeek, "local").Markdown(includeCost: true).Contains("USD 6.4000")) return false;
+            string named = digest.Markdown(false, false, true);
+            if (!named.Contains("演示项目") || !named.Contains("开发机") || !named.Contains("USD 6.6000")) return false;
+            if (named.Contains("private") || named.Contains("variant") || named.Contains(pid)) return false;
+            if (digest.Markdown(false).Contains("开发机") || digest.Markdown(true, false).Contains("演示项目")) return false;
+            foreach (string unsafeName in new[] { "/private/path", "https://private/?q=1", "abcdef0123456789", "[private](x)" })
+            {
+                aliases[pid] = unsafeName;
+                sample.sources[0].name = unsafeName;
+                if (Digest(ReportPeriod.ThisWeek).Markdown(false) != expected) return false;
+                if (Digest(ReportPeriod.ThisWeek).Markdown(true, false).Contains(unsafeName)) return false;
+            }
+            sample.sources[0].name = "private";
+            if (Digest(ReportPeriod.ThisWeek).Markdown(true, false).Contains("private")) return false;
+            if (!Digest(ReportPeriod.LastWeek).Markdown().Contains("2026-02-23 至 2026-03-01")) return false;
+            if (!Digest(ReportPeriod.ThisMonth).Markdown().Contains("11,750,000 Token")) return false;
+            var lastMonth = Digest(ReportPeriod.LastMonth);
+            sample.today = "2024-03-01";
+            if (!Digest(ReportPeriod.LastMonth).Markdown().Contains("2024-02-01 至 2024-02-29")) return false;
+            sample.today = "2026-01-01";
+            if (!Digest(ReportPeriod.ThisWeek).Markdown().Contains("2025-12-29 至 2026-01-01")) return false;
+            sample.today = "2026-03-08";
+            return lastMonth.IsEmpty && lastMonth.Markdown().Contains("2026-02-01 至 2026-02-28") && digest.Markdown() == expected;
         }
 
         bool CheckRemoteHealth()
@@ -427,6 +474,9 @@ namespace TokenBar
                 capture(view.name);
             }
 
+            OpenReport();
+            if (!anonymousProjects || !anonymousSources || includeCost || shareReport.IsEmpty) return 77;
+            capture("report");
             prefs.projectAliases[pGit] = "主力项目";
             prefs.projectAliases[pDir] = "随手笔记";
             prefs.pinnedProjects.Clear();

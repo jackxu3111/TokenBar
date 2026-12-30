@@ -233,16 +233,22 @@ namespace TokenBar
             return new Report(remote, day, 1, day, null, 0, null, "", null).SourceTokens;
         }
 
+        public Report PeriodReport(DateTime start, DateTime end, string source, HashSet<string> included,
+                                   Dictionary<string, double[]> custom)
+        {
+            string first = start.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+            string last = end.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+            var period = (Snapshot)MemberwiseClone();
+            period.rows = rows.Where(row => String.CompareOrdinal((string)row[0], first) >= 0 &&
+                                            String.CompareOrdinal((string)row[0], last) <= 0).ToArray();
+            return new Report(period, end, 0, null, null, 3, custom, source, included);
+        }
+
         public object StatusSummary(string zone, DateTime updatedUtc, string source, HashSet<string> included,
                                     Dictionary<string, double[]> custom)
         {
             var day = DateTime.ParseExact(today, "yyyy-MM-dd", CultureInfo.InvariantCulture);
-            int daysSinceMonday = ((int)day.DayOfWeek + 6) % 7;
-            string start = day.AddDays(-daysSinceMonday).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
-            var week = (Snapshot)MemberwiseClone();
-            week.rows = rows.Where(row => String.CompareOrdinal((string)row[0], start) >= 0 &&
-                                          String.CompareOrdinal((string)row[0], today) <= 0).ToArray();
-            var report = new Report(week, day, 0, null, null, 0, custom, source, included);
+            var report = PeriodReport(UsageDigest.Monday(day), day, source, included, custom);
             return new
             {
                 version = 1, date = today, timezone = zone,
@@ -422,7 +428,7 @@ namespace TokenBar
             if (b < 0 && a < 0 - b) return 0;
             return a + b;
         }
-        public long Tokens, Records, Cached, Input, FallbackTokens;
+        public long Tokens, Records, Cached, Input, FallbackTokens, Unknown;
         public double Cost, FallbackCost;
         public void Add(object[] row, double[] prices, PriceSource source = PriceSource.Reference)
         {
@@ -431,6 +437,7 @@ namespace TokenBar
             {
                 long n = Convert.ToInt64(row[5 + i]);
                 Tokens = ClampedAdd(Tokens, n);
+                if (prices == null) Unknown = ClampedAdd(Unknown, n);
                 if (i != 1) Input = ClampedAdd(Input, n);
                 if (i == 2) Cached = ClampedAdd(Cached, n);
                 if (prices != null)

@@ -100,9 +100,10 @@ struct RemoteActionError: LocalizedError, Sendable {
     private(set) var managingProjects = false
     var editingProjectID: String?
     var modalOpen = false
+    var shareReport: UsageDigest?
     var openRemoteSettings = false
     var syncingRemotes = false
-    var fullHeight: Bool { expanded || pricing || settings }
+    var fullHeight: Bool { expanded || pricing || settings || shareReport != nil }
     var activeSources: [RemoteSource] { snapshot.sources.filter(\.enabled) }
     var sourceNames: [String:String] {
         Dictionary(uniqueKeysWithValues: snapshot.sources.map { ($0.id, $0.name) })
@@ -430,13 +431,7 @@ struct RemoteActionError: LocalizedError, Sendable {
         let calendar = self.calendar
         let day = dayKey(updated, calendar: calendar)
         guard snapshot.today == nil || snapshot.today == day else { return }
-        let daysSinceMonday = (calendar.component(.weekday, from: updated) + 5) % 7
-        guard let monday = calendar.date(byAdding: .day, value: -daysSinceMonday, to: updated) else { return }
-        let start = dayKey(monday, calendar: calendar)
-        let week = Report(rows: snapshot.rows.filter { $0.day >= start && $0.day <= day },
-                          prices: snapshot.prices, source: source, included: automaticAgents ? nil : manualAgents,
-                          now: updated, calendar: calendar, modelAliases: snapshot.aliases,
-                          overrides: overrides, canonicalModels: snapshot.canonicalModels)
+        let week = periodReport(ReportPeriod.thisWeek.dates(through: updated, calendar: calendar))
         let summary = StatusSummary(date: day, timezone: zone.identifier,
                                     today_tokens: week.currentDay.tokens, week_tokens: week.sum.tokens,
                                     today_cost_usd: week.currentDay.cost, week_cost_usd: week.sum.cost,

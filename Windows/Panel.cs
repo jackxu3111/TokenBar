@@ -105,6 +105,12 @@ namespace TokenBar
             frame.RenderTransform = motion;
             var p = canvas = new Canvas { Width = 562, Height = height - 2 };
             frame.Child = p; frame.Margin = new Thickness(8);
+            if (page == "report")
+            {
+                ReportPreview();
+                return;
+            }
+            shareReport = null;
             Put(p, Logo("TokenBar", 32), 14, 10, 32, 32);
             TextAt(p, page == "main" ? "TokenBar" : page == "prices" ? "模型定价" : page == "zone" ? "统计时区" : page == "projects" ? "项目管理" : (page == "remotes" || page == "remote-edit") ? "远程来源" : "设置", 51, 14, 94, 17, Ink, true);
             var report = Current();
@@ -263,7 +269,11 @@ namespace TokenBar
             DrawHeatmap(r);
             var expand = Chip(p, expanded ? "收起明细  ⌃" : "展开用量明细  ﹀", 205, 388, 154, () => { expanded = !expanded; Render(); }, false, 24);
             expand.Background = Brushes.Transparent; ((TextBlock)expand.Child).Foreground = Blue;
-            if (expanded) Ranking(r);
+            if (expanded)
+            {
+                Chip(p, "生成报告", 456, 388, 88, () => OpenReport(), false, 24);
+                Ranking(r);
+            }
         }
         static readonly Brush[] Palette = new[] { "DBEBFF", "BFDCFF", "9BC8FF", "74B2FF", "5099FA", "327FEF", "1B66E0", "114FC3", "103CA0", "0C2974" }.Select(ColorOf).ToArray();
         void DrawHeatmap(Report report)

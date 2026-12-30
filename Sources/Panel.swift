@@ -4,6 +4,30 @@ struct Panel: View {
     @Bindable var store: Store
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     var body: some View {
+        Group {
+            if let digest = store.shareReport {
+                ReportPreview(store: store, digest: digest)
+            } else {
+                content
+            }
+        }
+        .padding(.horizontal, 18).padding(.vertical, 15)
+        .frame(width: 564, height: store.panelHeight, alignment: .top)
+        .background {
+            if reduceTransparency {
+                Color(white: 0.96)
+            } else {
+                let white = 1 - store.transparency
+                LinearGradient(colors: [.white.opacity(white + 0.12), .white.opacity(white - 0.05), .white.opacity(white + 0.02)],
+                               startPoint: .topLeading, endPoint: .bottomTrailing)
+            }
+        }
+        .clipShape(.rect(cornerRadius: 18, style: .continuous))
+        .environment(\.colorScheme, .light)
+        .tint(.ink)
+    }
+
+    private var content: some View {
         VStack(spacing: 12) {
             HStack(spacing: 6) {
                 Image(nsImage: NSImage(named: "TokenBar") ?? NSApp.applicationIconImage)
@@ -70,20 +94,6 @@ struct Panel: View {
                 }.font(.caption).foregroundStyle(.secondary)
             }
         }
-        .padding(.horizontal, 18).padding(.vertical, 15)
-        .frame(width: 564, height: store.panelHeight, alignment: .top)
-        .background {
-            if reduceTransparency {
-                Color(white: 0.96)
-            } else {
-                let white = 1 - store.transparency
-                LinearGradient(colors: [.white.opacity(white + 0.12), .white.opacity(white - 0.05), .white.opacity(white + 0.02)],
-                               startPoint: .topLeading, endPoint: .bottomTrailing)
-            }
-        }
-        .clipShape(.rect(cornerRadius: 18, style: .continuous))
-        .environment(\.colorScheme, .light)
-        .tint(.ink)
     }
 }
 

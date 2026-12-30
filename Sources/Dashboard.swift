@@ -132,6 +132,12 @@ struct Dashboard: View {
                 .frame(maxWidth: .infinity).frame(height: 18)
                 .contentShape(Rectangle())
             }.buttonStyle(.plain)
+            .overlay(alignment: .trailing) {
+                if store.expanded {
+                    Button("生成报告", systemImage: "doc.text") { store.openReport() }
+                        .buttonStyle(.borderless).controlSize(.small)
+                }
+            }
             if store.expanded {
                 Ranking(store: store, report: report)
                 HStack {

@@ -82,6 +82,7 @@ import Observation
         guard let anchor = buttonFrame, let screen = item?.button?.window?.screen else { return }
         dismissTask?.cancel()
         dismissTask = nil
+        store.shareReport = nil
         store.expanded = false
         store.pricing = false
         store.settings = false
@@ -111,7 +112,7 @@ import Observation
                 do { try await Task.sleep(for: .milliseconds(80)) } catch { return }
                 guard let self, self.panel.isVisible, let anchor = self.buttonFrame else { return }
                 // Keep editing and sheets open until dismissed explicitly.
-                if self.store.settings || self.store.pricing || self.store.modalOpen || !self.trackingMenus.isEmpty ||
+                if self.store.settings || self.store.pricing || self.store.shareReport != nil || self.store.modalOpen || !self.trackingMenus.isEmpty ||
                     self.panel.attachedSheet != nil || NSEvent.pressedMouseButtons != 0 {
                     outsideSince = nil
                     continue

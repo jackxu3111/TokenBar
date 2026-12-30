@@ -277,7 +277,7 @@ import SwiftUI
         let previewSnap = Snapshot(rows: multiRows, prices: snapshot.prices, warnings: [], aliases: snapshot.aliases, detected: snapshot.detected, sources: mockSources)
         let panels = ["compact", "dashboard", "dark", "prices", "settings", "subset",
                       "projects", "projects-cost", "project-focus", "project-long", "project-unknown",
-                      "projects-pinned", "project-manager", "remote", "remotes"]
+                      "projects-pinned", "project-manager", "remote", "remotes", "report"]
         for file in panels {
             let dark = file == "dark", pricing = file == "prices"
             store.snapshot = (file == "remote" || file == "remotes") ? previewSnap : snapshot
@@ -323,6 +323,10 @@ import SwiftUI
                 precondition(store.report.firstAfterPins != nil)
             }
             if file == "project-manager" { store.openProjectManager(editing: store.pinnedProjects.first) }
+            if file == "report" {
+                store.snapshot = fixture
+                store.openReport()
+            }
             precondition(store.panelHeight == (file == "compact" ? 427 : 686))
             // Offscreen rendering can capture AgentSettings before its onAppear navigation runs.
             let preview = Group {
@@ -360,8 +364,8 @@ private extension Check {
         let json = """
         {"prices":{"*":[1,1,1,1]},"aliases":{"variant":"base"},"warnings":[],"detected":[],
          "rows":[["2026-03-01","codex","variant","private",1,9000000,0,0,0],
-                 ["2026-03-02","codex","variant","private",1,1000000,0,0,0],
-                 ["2026-03-08","codex","variant","private",1,1000000,500000,100000,50000],
+                 ["2026-03-02","codex","variant","private",1,1000000,0,0,0,"local",false,"\(git)"],
+                 ["2026-03-08","codex","variant","private",1,1000000,500000,100000,50000,"local",false,"\(git)"],
                  ["2026-03-08","claude","other","private",1,7,0,0,0],
                  ["2026-03-08","codex","variant","private",1,100000,0,0,0,"private-remote"],
                  ["2026-03-09","codex","variant","private",1,9000000,0,0,0]]}
@@ -388,9 +392,12 @@ private extension Check {
         precondition(local["today_tokens"] as? Int == 1_650_000 && local["week_tokens"] as? Int == 2_650_000)
         precondition(abs((local["today_cost_usd"] as! Double) - 4.4) < 1e-9)
         precondition(abs((local["week_cost_usd"] as! Double) - 6.4) < 1e-9)
+        store.openReport()
+        precondition(store.shareReport!.markdown(includeCost: true).contains("USD 6.4000"))
         store.source = ""
         let all = try read()
         precondition(all["today_tokens"] as? Int == 1_750_000)
+        checkDigest(store)
         store.setAgents([])
         let empty = try read()
         precondition(empty["week_tokens"] as? Int == 0 && empty["updated_at"] as? String == "2026-03-08T15:30:00Z")
@@ -403,6 +410,77 @@ private extension Check {
         await store.refresh(allowAutoRemoteSync: false)
         let afterFailure = try Data(contentsOf: path)
         precondition(!store.error.isEmpty && saved == afterFailure)
+    }
+
+    @MainActor static func checkDigest(_ store: Store) {
+        store.snapshot.projects[git] = ProjectInfo(name: "private", kind: "git", code: "private")
+        store.setProjectAlias("演示项目", for: git)
+        store.snapshot.sources = [
+            RemoteSource(id: "private-remote", name: "开发机", kind: "ssh", enabled: true, autoSync: false,
+                         lastSync: 0, lastError: "private", records: 1, endpoint: "dev@private",
+                         hasToken: false, port: 22, python: "python3", identity: "/private")
+        ]
+        store.focusProject(git)
+        store.openReport()
+        let digest = store.shareReport!
+        let expected = """
+        # AI 用量周报
+
+        2026-03-02 至 2026-03-08（Asia/Shanghai）
+
+        - 总用量 · 2,750,000 Token
+        - 活跃天数 · 2 天
+        - 涉及项目 · 1 个
+
+        ## 项目分布
+
+        - 项目 A · 2,650,000 Token
+        - 未归类 · 100,000 Token
+
+        ## 来源分布
+
+        - 来源 A · 2,650,000 Token
+        - 来源 B · 100,000 Token
+        """
+        precondition(digest.markdown() == expected)
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
+        precondition(ReportPreview.copy(digest.markdown(), to: pasteboard))
+        precondition(pasteboard.string(forType: .string) == expected)
+        let named = digest.markdown(anonymousProjects: false, anonymousSources: false, includeCost: true)
+        precondition(named.contains("演示项目") && named.contains("开发机") && named.contains("USD 6.6000"))
+        precondition(!named.contains("private") && !named.contains("variant") && !named.contains(git))
+        precondition(!digest.markdown(anonymousSources: false).contains("演示项目"))
+        precondition(!digest.markdown(anonymousProjects: false).contains("开发机"))
+        for unsafe in ["/private/path", "https://private/?q=1", "abcdef0123456789", "[private](x)"] {
+            store.setProjectAlias(unsafe, for: git)
+            store.snapshot.sources[0] = RemoteSource(id: "private-remote", name: unsafe, kind: "http",
+                enabled: true, autoSync: false, lastSync: 0, lastError: "", records: 1,
+                endpoint: "https://private", hasToken: false, port: 0, python: "", identity: "")
+            store.openReport()
+            precondition(store.shareReport!.markdown(anonymousProjects: false) == expected)
+            precondition(!store.shareReport!.markdown(anonymousSources: false).contains(unsafe))
+        }
+        store.snapshot.sources[0] = RemoteSource(id: "private-remote", name: "private", kind: "ssh",
+            enabled: true, autoSync: false, lastSync: 0, lastError: "", records: 1,
+            endpoint: "dev@private", hasToken: false, port: 22, python: "", identity: "")
+        store.openReport()
+        precondition(!store.shareReport!.markdown(anonymousSources: false).contains("private"))
+        store.openReport(.lastWeek)
+        precondition(store.shareReport!.markdown().contains("2026-02-23 至 2026-03-01"))
+        store.openReport(.thisMonth)
+        precondition(store.shareReport!.markdown().contains("11,750,000 Token"))
+        store.openReport(.lastMonth)
+        precondition(store.shareReport!.isEmpty && store.shareReport!.markdown().contains("2026-02-01 至 2026-02-28"))
+        store.snapshot.today = "2024-03-01"
+        store.openReport(.lastMonth)
+        precondition(store.shareReport!.markdown().contains("2024-02-01 至 2024-02-29"))
+        store.snapshot.today = "2026-01-01"
+        store.openReport()
+        precondition(store.shareReport!.markdown().contains("2025-12-29 至 2026-01-01"))
+        store.snapshot.today = nil
+        precondition(digest.markdown() == expected)
+        store.shareReport = nil
     }
 
     static func checkRemoteHealth() throws {
