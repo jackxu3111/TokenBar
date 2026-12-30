@@ -40,7 +40,7 @@ with tempfile.TemporaryDirectory() as temp:
         assert read_status() == {'state': 'uninitialized', 'stale': True}
         (settings / 'options.json').write_text(json.dumps(dict(zone='UTC', chinese='1', cost='1', fx='7.25')))
         (settings / 'prices.json').write_text(json.dumps({'bad': [1], 'valid': [1, 2, 3, 4]}))
-        views = ('compact', 'expanded', 'settings', 'zone', 'prices', 'remotes', 'projects', 'project-focus', 'projects-pinned', 'project-manager', 'report')
+        views = ('compact', 'expanded', 'settings', 'zone', 'prices', 'remotes', 'projects', 'project-focus', 'projects-pinned', 'project-manager', 'report', 'cache')
         for name in views:
             (app.parent / (name+'-windows.png')).unlink(missing_ok=True)
         subprocess.run([str(app/'TokenBar.exe'),'--smoke'],check=True,env=env,cwd=app,timeout=60)

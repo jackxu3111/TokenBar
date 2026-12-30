@@ -93,6 +93,7 @@ struct Entry: Decodable, Sendable {
     let project: String
     let count: Int
     let tokens: [Int]
+    let verifiedRead, verifiedWrite: Int
     init(from decoder: Decoder) throws {
         var c = try decoder.unkeyedContainer()
         day = try c.decode(String.self)
@@ -104,6 +105,16 @@ struct Entry: Decodable, Sendable {
         source = c.isAtEnd ? "local" : try c.decodeIfPresent(String.self) ?? "local"
         longContext = c.isAtEnd ? false : try c.decodeIfPresent(Bool.self) ?? false
         project = c.isAtEnd ? "" : normalizeProjectID((try? c.decode(String.self)) ?? "")
+        // Legacy rows, remote events and unverified logs contribute only to volume.
+        if source == "local", (app == "claude" || app == "codex"), !c.isAtEnd,
+           let read = try? c.decode(Int.self), let write = try? c.decode(Int.self),
+           read >= 0, read <= tokens[2], write >= 0, write <= tokens[3] {
+            verifiedRead = read
+            verifiedWrite = write
+        } else {
+            verifiedRead = 0
+            verifiedWrite = 0
+        }
     }
 }
 
@@ -336,6 +347,7 @@ func dayKey(_ date: Date, calendar: Calendar = .current) -> String {
 
 struct Report {
     var sum = Total()
+    var cache = CacheMetrics()
     var sourceTokens = [String:Int]()
     var remoteTokens = 0
     var lastSourceDay = [String:String]()
@@ -380,6 +392,7 @@ struct Report {
             sourceTokens[r.source, default: 0] = clampedAdd(sourceTokens[r.source, default: 0], value)
             if r.source != "local" { remoteTokens = clampedAdd(remoteTokens, value) }
             sum.add(r, rate: rate, source: priceSource)
+            cache.add(r, rate: rate, source: priceSource)
             if priceSource == .fallback { fallbackModels.insert(r.model) }
             let first = projectAgents[r.project] == nil
             if r.project.isEmpty {

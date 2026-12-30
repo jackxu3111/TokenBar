@@ -464,6 +464,7 @@ namespace TokenBar
         public DateTime? LastRemoteDay;
         public Dictionary<string, long> Models = new Dictionary<string, long>();
         public Total Sum = new Total(), Today = new Total();
+        public readonly CacheMetrics Cache = new CacheMetrics();
         public Dictionary<DateTime, Total> Daily = new Dictionary<DateTime, Total>();
         public Dictionary<string, Total> Groups = new Dictionary<string, Total>();
         public Dictionary<string, Dictionary<string, long>> ProjectAgents = new Dictionary<string, Dictionary<string, long>>();
@@ -504,6 +505,7 @@ namespace TokenBar
                 if (selected.HasValue ? day != selected.Value :
                     day > today || (days > 0 && day <= today.AddDays(-days))) continue;
                 Sum.Add(row, rates, priceSource);
+                Cache.Add(row, rates, priceSource);
                 if (!SourceTokens.ContainsKey(origin)) SourceTokens[origin] = 0;
                 SourceTokens[origin] = Total.ClampedAdd(SourceTokens[origin], volume);
                 if (origin != "local") RemoteTokens = Total.ClampedAdd(RemoteTokens, volume);

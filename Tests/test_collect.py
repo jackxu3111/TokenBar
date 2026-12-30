@@ -969,7 +969,10 @@ class ProjectTest(unittest.TestCase):
         self.assertNotIn('项目归属暂不可用', snap['warnings'])
         self.assertNotIn('项目元数据不可用', snap['warnings'])
         for row in snap['rows']:
-            self.assertEqual(len(row), 12)
+            self.assertIn(len(row), (12, 14))
+            if len(row) == 14:
+                self.assertEqual(row[9], 'local')
+                self.assertTrue(0 <= row[12] <= row[7] and 0 <= row[13] <= row[8])
             self.assertIsInstance(row[10], bool)
             if row[11]:
                 self.assertRegex(row[11], '^[a-f0-9]{16}$')
@@ -1377,6 +1380,38 @@ class ProjectTest(unittest.TestCase):
         self.assertFalse(self.run_collect()['projects'])
         self.assertEqual(self.query('select frozen from cc_prev_rollups'),[(1,)])
 
+    def test_cache_evidence_follows_project_splits_not_cc_or_remote(self):
+        self.seed_cc()
+        model = 'claude-sonnet-4-6'
+        self.request('cc', 's1', 25, app='claude', model=model, r=17)
+        records = []
+        for n, (folder, read, write) in enumerate([('one', 11, 12), ('two', 21, 22), ('two', 30, 0)]):
+            usage = dict(input_tokens=3, output_tokens=4, cache_read_input_tokens=read,
+                         cache_creation_input_tokens=write)
+            if n == 1:
+                usage['cache_creation'] = dict(ephemeral_5m_input_tokens=7, ephemeral_1h_input_tokens=15)
+            if n == 2:
+                del usage['input_tokens']
+            records.append(dict(type='assistant', timestamp=self.t + n + 1, sessionId='s1',
+                                cwd=str(self.work / folder), message=dict(id='m' + str(n), model=model, usage=usage)))
+        path = self.write('.claude/projects/demo/s1.jsonl', '\n'.join(map(json.dumps, records)))
+        os.utime(path, (self.t + 10, self.t + 10))
+        snap = self.run_collect()
+        self.assertEqual(sum(row[7] for row in snap['rows']), 79)
+        trusted = {snap['projects'][row[11]]['name']: row[12:] for row in snap['rows'] if len(row) == 14}
+        self.assertEqual(trusted, {'one': [11, 12], 'two': [21, 7]})
+        self.assertEqual(len(next(row for row in snap['rows'] if row[7] == 17)), 12)
+        with closing(sqlite3.connect(self.ledger)) as db, db:
+            db.execute("insert into remote_sources(id,name,kind) values('srv','Demo','snapshot')")
+            db.execute("insert into remote_events values('srv','key',?,?,?,?,?,?,?,?)",
+                       (self.t, c.digest('s1'), model, 1, 2, 3, 4, 'claude'))
+        remote = next(row for row in self.run_collect()['rows'] if row[9] == 'srv')
+        self.assertEqual(len(remote), 12)
+        with patch.object(c, 'load_projects', side_effect=ImportError), redirect_stdout(StringIO()) as out:
+            c.main(c.ZoneInfo('UTC'))
+        unassigned = json.loads(out.getvalue())['rows']
+        self.assertEqual([row[12:] for row in unassigned if len(row) == 14], [[32, 19]])
+
     def test_cc_message_and_tail_same_day(self):
         self.seed_cc()
         self.chat('multi',[('a',self.work/'a'),('b',self.work/'b')])
@@ -1564,6 +1599,54 @@ class CodexAndScanStateTest(unittest.TestCase):
         with redirect_stdout(StringIO()) as out:
             c.main(c.ZoneInfo(zone))
         return json.loads(out.getvalue())
+
+    def test_cache_evidence_rescan_hot_cache_and_replacement(self):
+        rel = '.codex/sessions/cache.jsonl'
+        def record(key, ts, read, write=0):
+            return dict(type='token_usage_record', timestamp=ts, payload=dict(
+                thread_id='s', response_id=key, model='gpt-5.4',
+                usage=dict(input_tokens=100, output_tokens=2, cached_input_tokens=read, cache_write_input_tokens=write)))
+        path = self.write_lines(rel, [record('a', 110, 80), record('b', 111, 40, 5), record('c', 112, 120)])
+        first = self.run_collect()['rows'][0]
+        self.assertEqual(first[7:9], [240, 5])
+        self.assertEqual(first[12:], [80, 0])
+        self.assertEqual(self.run_collect()['rows'], [first])
+        # Upgrade without raw evidence cannot confer eligibility on orphaned history.
+        with closing(sqlite3.connect(self.ledger)) as db, db:
+            db.execute('delete from tail_cache_evidence')
+            db.execute("update scan_state set parser_version=2 where app='codex'")
+            db.execute("insert into tail values('old',101,'codex','gpt-5.4',?,1,1,11,0)", (c.digest('s'),))
+        upgraded = self.run_collect()['rows'][0]
+        self.assertEqual(upgraded[7], 251)
+        self.assertEqual(upgraded[12:], [80, 0])
+        self.write_lines(rel, [record('a', 115, 15), record('a', 115, 55, 4), record('a', 109, 40)])
+        self.assertEqual(len(self.run_collect()['rows'][0]), 12)
+        self.write_lines(rel, [record('a', 116, 35)])
+        self.assertEqual(self.run_collect()['rows'][0][12:], [35, 0])
+        path.unlink()
+        self.assertEqual(self.run_collect()['rows'][0][12:], [35, 0])
+        self.cc.touch()
+        with patch.object(c, 'history', return_value=([], {'codex': 200}, {}, [])):
+            self.assertEqual(self.run_collect()['rows'], [])
+        with closing(sqlite3.connect(self.ledger)) as db:
+            self.assertEqual(db.execute('select count(*) from tail_cache_evidence').fetchone()[0], 0)
+
+    def test_cache_evidence_requires_known_native_fields(self):
+        usage = dict(input_tokens=8, output_tokens=1, cache_read_input_tokens=20, cache_creation_input_tokens=5)
+        check = c._AGENT.verified_cache_counts
+        self.assertEqual(check('claude', 'claude-sonnet-4-6', usage), (20, 5))
+        self.assertEqual(check('claude', 'other', usage), (0, 0))
+        self.assertEqual(check('codebuddy', 'claude-sonnet-4-6', usage), (0, 0))
+        self.assertEqual(check('claude', 'claude-sonnet-4-6', dict(usage, cache_creation={})), (20, 0))
+        self.assertEqual(check('claude', 'claude-sonnet-4-6', dict(usage, input_tokens=True)), (0, 0))
+        self.assertEqual(check('codex', 'gpt-5.4', dict(usage, cached_input_tokens=8.5)), (0, 0))
+        self.write_lines('.codex/sessions/legacy.jsonl', [
+            dict(type='turn_context', timestamp=100, payload=dict(turn_id='t', model='gpt-5.4')),
+            dict(type='event_msg', timestamp=110, payload=dict(type='token_count', info=dict(
+                total_token_usage=dict(input_tokens=20, output_tokens=1, cached_input_tokens=10)))),
+        ])
+        legacy = self.run_collect()['rows'][0]
+        self.assertEqual((len(legacy), legacy[7]), (12, 10))
 
     def test_codex_recursive_discovery_and_legacy_token_count(self):
         rel = '.codex/multica-sessions/a/b/c/2026/08/14/rollout-2026-08-14-11111111-1111-1111-1111-111111111111.jsonl'

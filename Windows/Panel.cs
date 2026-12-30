@@ -181,6 +181,7 @@ namespace TokenBar
             PublishStatus();
             Render();
         }
+        bool cacheDetails;
         void Overview(Report r)
         {
             var p = canvas;
@@ -271,9 +272,13 @@ namespace TokenBar
             expand.Background = Brushes.Transparent; ((TextBlock)expand.Child).Foreground = Blue;
             if (expanded)
             {
+                Chip(p, cacheDetails ? "‹ 返回排行" : "缓存价格差估算", 18, 388, 122,
+                     () => { cacheDetails = !cacheDetails; Render(); }, false, 24);
                 Chip(p, "生成报告", 456, 388, 88, () => OpenReport(), false, 24);
-                Ranking(r);
+                if (cacheDetails) CacheBreakdown(r.Cache);
+                else Ranking(r);
             }
+            else cacheDetails = false;
         }
         static readonly Brush[] Palette = new[] { "DBEBFF", "BFDCFF", "9BC8FF", "74B2FF", "5099FA", "327FEF", "1B66E0", "114FC3", "103CA0", "0C2974" }.Select(ColorOf).ToArray();
         void DrawHeatmap(Report report)

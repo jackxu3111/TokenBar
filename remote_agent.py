@@ -94,7 +94,48 @@ def _sig_four(nums):
     return digest(f'{nums[0]}:{nums[1]}:{nums[2]}:{nums[3]}')
 
 
-def parse_codex_lines(lines, path, file_id, cut_ts, existing_legacy_by_sid=None, normalize_fn=None, inclusive_cut=False):
+def verified_cache_counts(app, model, usage):
+    """Subset with known input semantics. Never infer support from a model price."""
+    if not isinstance(usage, dict) or not isinstance(model, str):
+        return 0, 0
+    inp, out = usage.get('input_tokens'), usage.get('output_tokens')
+    if type(inp) is not int or type(out) is not int or min(inp, out) < 0:
+        return 0, 0
+    if app == 'codex' and re.match(r'^(gpt-|o[1-9](?:-|$))', model):
+        read = usage.get('cached_input_tokens')
+        write = usage.get('cache_write_input_tokens', 0)
+        if type(read) is int and 0 < read <= inp and type(write) is int and write == 0:
+            return read, 0
+    if app == 'claude' and model.startswith('claude-'):
+        read = usage.get('cache_read_input_tokens', 0)
+        write = usage.get('cache_creation_input_tokens', 0)
+        if type(read) is not int or type(write) is not int or min(read, write) < 0:
+            return 0, 0
+        # The four-column price table has a single standard write price.
+        if 'cache_creation' in usage:
+            tiers = usage['cache_creation']
+            if not isinstance(tiers, dict):
+                return read, 0
+            short = tiers.get('ephemeral_5m_input_tokens', 0)
+            long = tiers.get('ephemeral_1h_input_tokens', 0)
+            if type(short) is not int or type(long) is not int or min(short, long) < 0 or short + long != write:
+                return read, 0
+            write = short
+        return read, write
+    return 0, 0
+
+
+def record_cache_check(checks, key, ts, app, model, usage):
+    # Equal-timestamp replacements follow the ledger's last-writer rule.
+    counts = verified_cache_counts(app, model, usage)
+    if any(counts):
+        checks[key, ts] = counts
+    else:
+        checks.pop((key, ts), None)
+
+
+def parse_codex_lines(lines, path, file_id, cut_ts, existing_legacy_by_sid=None, normalize_fn=None,
+                      inclusive_cut=False, cache_checks=None):
     norm = normalize if normalize_fn is None else normalize_fn
     existing_legacy_by_sid = existing_legacy_by_sid or {}
     match = UUID_RE.search(path.stem)
@@ -182,9 +223,12 @@ def parse_codex_lines(lines, path, file_id, cut_ts, existing_legacy_by_sid=None,
                     no_resp_counts[base_k] = dup + 1
                     key = str(when) if dup == 0 else f'{when}#{dup}'
                 tail_id = digest(f'codex:{sid}:{key}')
+                normalized = norm(model)
+                if cache_checks is not None and ts > cut_ts and any(nums):
+                    record_cache_check(cache_checks, tail_id, ts, 'codex', normalized, p['usage'])
                 new_events.append(dict(
                     tail_id=tail_id, ts=ts, sid=sid, sid_digest=digest(sid),
-                    model=norm(model), nums=nums, tid=tid, sig=_sig_four(nums), idx=line_idx,
+                    model=normalized, nums=nums, tid=tid, sig=_sig_four(nums), idx=line_idx,
                 ))
             except (KeyError, ValueError, TypeError, AttributeError):
                 bad_count += 1

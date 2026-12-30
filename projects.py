@@ -848,6 +848,7 @@ def split(row, parts, residual=False):
 def annotate(db, meta, rows, tail, gcp, tail_start, zone):
     # Keep the source of local rows distinct when tail and baseline share a reporting day.
     parts = defaultdict(dict)
+    verified = {}
 
     def add(origin, day, app, model, sid, long, pid, nums):
         group = parts[origin, day, app, model, sid, bool(long)]
@@ -860,10 +861,19 @@ def annotate(db, meta, rows, tail, gcp, tail_start, zone):
         if sid and app in ('claude','codebuddy','workbuddy'):
             day = dt.datetime.fromtimestamp(t, zone).date().isoformat()
             add('cc', day, app, model, sid, False, pid, nums)
-    for key, t, app, model, sid, *nums in tail:
-        if app in ('claude','codebuddy','workbuddy'):
+    for event in tail:
+        key, t, app, model, sid = event[:5]
+        by_message = app in ('claude','codebuddy','workbuddy')
+        checked = len(event) >= 11 and event[9] is not None
+        if by_message or checked:
             day = dt.datetime.fromtimestamp(t, zone).date().isoformat()
-            add('tail', day, app, model, sid, False, meta.lookup(app, sid, key), (1, *nums))
+            pid = meta.lookup(app, sid, key if by_message else '')
+            if by_message:
+                add('tail', day, app, model, sid, False, pid, (1, *event[5:9]))
+            if checked:
+                counts = verified.setdefault((day, app, model, sid, pid), [0, 0])
+                counts[0] += event[9]
+                counts[1] += event[10]
     for group, key, nums in gcp:
         add('remote', *group, False, meta.lookup('gcp', '', key), nums)
 
@@ -876,8 +886,15 @@ def annotate(db, meta, rows, tail, gcp, tail_start, zone):
         found = parts.get((origin, day, app, model, sid, False))
         if found:
             partial = origin == 'archive'
-            output.extend(split(row, found, residual=partial))
+            chunks = split(row, found, residual=partial)
         else:
             pid = meta.lookup(app, sid) if origin in ('cc', 'tail') else ''
-            output.append([*row, pid])
+            chunks = [[*row, pid]]
+        if origin == 'tail' and verified:
+            for chunk in chunks:
+                counts = verified.get((day, app, model, sid, chunk[11]))
+                if counts and counts[0] <= chunk[7] and counts[1] <= chunk[8]:
+                    # Optional trailing fields keep all original column positions stable.
+                    chunk.extend(counts)
+        output.extend(chunks)
     return output, meta.display(output)

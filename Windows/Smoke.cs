@@ -12,6 +12,59 @@ namespace TokenBar
     {
         static bool Near(double a, double b) => Math.Abs(a - b) <= 1e-8 + 1e-12 * Math.Max(1, Math.Abs(b));
 
+        bool CheckCacheMetrics(Action<string> capture)
+        {
+            const string pid = "aaaa110000000001";
+            string day = data.today;
+            var sample = new Snapshot
+            {
+                today = day, detected = new[] { "claude", "codex" },
+                sources = new[] { new RemoteSource { id = "srv", name = "测试来源", kind = "snapshot", enabled = true } },
+                prices = new Dictionary<string, double[]> { { "*", new[] { 2d, 1, 1, 1 } }, { "partial", new[] { 2d, 1, .5, 0 } } },
+                aliases = new Dictionary<string, string> { { "variant", "base" } },
+                rows = new[]
+                {
+                    new object[] { day, "claude", "variant", "a", 1, 100, 10, 1000000, 2000000, "local", false, pid, 1000000, 2000000 },
+                    new object[] { day, "claude", "partial", "b", 1, 100, 10, 1000000, 1000000, "local", false, "", 1000000, 1000000 },
+                    new object[] { day, "codex", "unknown", "c", 1, 100, 10, 1000000, 0, "local", false, "", 1000000, 0 },
+                    new object[] { day, "claude", "variant", "d", 1, 100, 10, 1000000, 0, "srv", false, "", 1000000, 0 },
+                    new object[] { day, "claude", "variant", "e", 1, 100, 10, 1000000, 0 }
+                }
+            };
+            sample.rows = Json.Deserialize<object[][]>(Json.Serialize(sample.rows));
+            var rates = new Dictionary<string, double[]> { { "base", new[] { 3d, 1, .3, 6 } } };
+            var cache = new Report(sample, Today, 1, null, null, 0, rates, "", null).Cache;
+            if (cache.Reads != 5000000 || cache.Writes != 3000000 || cache.PricedReads != 2000000 || cache.PricedWrites != 2000000) return false;
+            if (cache.Unverified != 2000000 || cache.Fallback != 1000000 || cache.Missing != 1000000) return false;
+            if (cache.Coverage != .5 || !Near(cache.ReadDelta, 4.2) || cache.WriteDelta != -6 || !Near(cache.Delta.Value, -1.8)) return false;
+            var scoped = new Report(sample, Today, 0, Today, "claude", 0, rates, "local", null, pid).Cache;
+            if (scoped.Coverage != 1 || !Near(scoped.Delta.Value, -3.3)) return false;
+            var zeros = new Dictionary<string, double[]> { { "variant", new double[4] } };
+            var free = new Report(sample, Today, 0, null, null, 0, zeros, "", null, pid).Cache;
+            if (free.Coverage != 1 || free.Delta != 0) return false;
+            var empty = new Report(sample, Today, 0, null, null, 0, null, "", new HashSet<string>()).Cache;
+            if (empty.Coverage.HasValue || empty.Delta.HasValue) return false;
+            var huge = new CacheMetrics();
+            var hugeRow = new object[] { day, "claude", "m", "", 1, 0, 0, long.MaxValue, long.MaxValue, "local", false, "", long.MaxValue, 0 };
+            for (int i = 0; i < 2; i++) huge.Add(hugeRow, new double[4], PriceSource.Custom);
+            if (huge.Reads != long.MaxValue || huge.Unverified != long.MaxValue || huge.Coverage != .5) return false;
+            var original = data;
+            data = sample;
+            custom["base"] = rates["base"];
+            projectScope = null;
+            cacheDetails = true;
+            expanded = true;
+            page = "main";
+            if (Current().Cache.Coverage != .5) return false;
+            capture("cache");
+            data = original;
+            custom.Remove("base");
+            cacheDetails = false;
+            sample.prices.Clear();
+            var missing = new Report(sample, Today, 0, null, null, 0, null, "", null, pid).Cache;
+            return missing.Coverage == 0 && missing.Missing == 3000000 && !missing.Delta.HasValue;
+        }
+
         bool CheckStatus()
         {
             var sample = new Snapshot
@@ -477,6 +530,7 @@ namespace TokenBar
             OpenReport();
             if (!anonymousProjects || !anonymousSources || includeCost || shareReport.IsEmpty) return 77;
             capture("report");
+            if (!CheckCacheMetrics(capture)) return 78;
             prefs.projectAliases[pGit] = "主力项目";
             prefs.projectAliases[pDir] = "随手笔记";
             prefs.pinnedProjects.Clear();

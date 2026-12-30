@@ -89,7 +89,13 @@ struct RemoteActionError: LocalizedError, Sendable {
     var busy = false
     @ObservationIgnored private var pendingRefresh = false
     @ObservationIgnored private var pendingSyncRemote = false
-    var expanded = false { didSet { if expanded != oldValue { resize?() } } }
+    var cacheDetails = false
+    var expanded = false {
+        didSet {
+            if !expanded { cacheDetails = false }
+            if expanded != oldValue { resize?() }
+        }
+    }
     var pricing = false { didSet { if pricing != oldValue { resize?() } } }
     var settings = false {
         didSet {

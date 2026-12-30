@@ -122,6 +122,7 @@ import SwiftUI
         precondition(store.agentOrder == AgentPicker.order)
         store.showAgents()
         let todayStr = dayKey(.now, calendar: store.calendar)
+        let cacheFixture = try checkCacheMetrics(day: todayStr, calendar: store.calendar)
         let localRow = try JSONDecoder().decode(Entry.self, from: Data("[\"\(todayStr)\",\"claude\",\"claude-sonnet-4-6\",\"local123456\",1,1000,200,300,0,\"local\"]".utf8))
         let remoteARow = try JSONDecoder().decode(Entry.self, from: Data("[\"\(todayStr)\",\"claude\",\"claude-sonnet-4-6\",\"remA1234567\",2,5000,1000,2000,0,\"remote-a\"]".utf8))
         let remoteBRow = try JSONDecoder().decode(Entry.self, from: Data("[\"2026-01-10\",\"codex\",\"gpt-5.6-luna\",\"remB1234567\",1,3000,500,0,0,\"remote-b\"]".utf8))
@@ -277,13 +278,21 @@ import SwiftUI
         let previewSnap = Snapshot(rows: multiRows, prices: snapshot.prices, warnings: [], aliases: snapshot.aliases, detected: snapshot.detected, sources: mockSources)
         let panels = ["compact", "dashboard", "dark", "prices", "settings", "subset",
                       "projects", "projects-cost", "project-focus", "project-long", "project-unknown",
-                      "projects-pinned", "project-manager", "remote", "remotes", "report"]
+                      "projects-pinned", "project-manager", "remote", "remotes", "cache", "report"]
         for file in panels {
             let dark = file == "dark", pricing = file == "prices"
             store.snapshot = (file == "remote" || file == "remotes") ? previewSnap : snapshot
             store.countStyle = file == "compact" ? .english : .chinese
             fx.yuan = dark || pricing
             store.expanded = file != "compact"
+            store.cacheDetails = file == "cache"
+            if store.cacheDetails {
+                store.snapshot = cacheFixture
+                store.overrides = ["base": [3, 1, 0.3, 6]]
+                store.days = 7
+                store.selected = ""
+                store.agent = ""
+            }
             store.pricing = pricing
             store.exitProject()
             store.selectGroup(dark ? 1 : 0)
@@ -350,6 +359,44 @@ import SwiftUI
 }
 
 private extension Check {
+    static func checkCacheMetrics(day: String, calendar: Calendar) throws -> Snapshot {
+        let json = """
+        {"prices":{"*":[2,1,1,1],"partial":[2,1,0.5,0]},"aliases":{"variant":"base"},"warnings":[],"detected":[],
+         "sources":[{"id":"srv","name":"测试来源","kind":"snapshot","enabled":true,"auto_sync":false,
+                     "last_sync":0,"last_error":"","records":1,"endpoint":"","has_token":false,"port":0,"python":"","identity":""}],
+         "rows":[["\(day)","claude","variant","a",1,100,10,1000000,2000000,"local",false,"\(git)",1000000,2000000],
+                 ["\(day)","claude","partial","b",1,100,10,1000000,1000000,"local",false,"",1000000,1000000],
+                 ["\(day)","codex","unknown","c",1,100,10,1000000,0,"local",false,"",1000000,0],
+                 ["\(day)","claude","variant","d",1,100,10,1000000,0,"srv",false,"",1000000,0],
+                 ["\(day)","claude","variant","e",1,100,10,1000000,0]]}
+        """
+        let snap = try JSONDecoder().decode(Snapshot.self, from: Data(json.utf8))
+        let rates = ["base": [3.0, 1, 0.3, 6]]
+        let report = Report(rows: snap.rows, prices: snap.prices, days: 1, calendar: calendar,
+                            modelAliases: snap.aliases, overrides: rates)
+        let cache = report.cache
+        precondition(cache.reads == 5_000_000 && cache.writes == 3_000_000)
+        precondition(cache.pricedReads == 2_000_000 && cache.pricedWrites == 2_000_000)
+        precondition(cache.unverified == 2_000_000 && cache.missing == 1_000_000 && cache.fallback == 1_000_000)
+        precondition(cache.coverage == 0.5 && abs(cache.readDelta - 4.2) < 1e-10)
+        precondition(cache.writeDelta == -6 && abs(cache.delta! + 1.8) < 1e-10)
+        let scoped = Report(rows: snap.rows, selected: day, agent: "claude", source: "local", calendar: calendar,
+                            projectScope: .project(git), modelAliases: snap.aliases, overrides: rates).cache
+        precondition(scoped.coverage == 1 && abs(scoped.delta! + 3.3) < 1e-10)
+        let zero = Report(rows: [snap.rows[0]], calendar: calendar, overrides: ["variant": [0,0,0,0]]).cache
+        precondition(zero.delta == 0 && zero.coverage == 1)
+        let missing = Report(rows: [snap.rows[0]], calendar: calendar).cache
+        precondition(missing.coverage == 0 && missing.delta == nil && missing.missing == 3_000_000)
+        let empty = Report(rows: snap.rows, included: [], calendar: calendar).cache
+        precondition(empty.coverage == nil && empty.delta == nil)
+        let hugeRow = try JSONDecoder().decode(Entry.self, from: Data("""
+        ["\(day)","claude","m","",1,0,0,\(Int.max),\(Int.max),"local",false,"",\(Int.max),0]
+        """.utf8))
+        let huge = Report(rows: [hugeRow, hugeRow], calendar: calendar, overrides: ["m": [0,0,0,0]]).cache
+        precondition(huge.reads == Int.max && huge.unverified == Int.max && huge.coverage == 0.5)
+        return snap
+    }
+
     @MainActor static func checkStatus(probe: URL, fx: Exchange) async throws {
         let path = probe.appendingPathExtension("json")
         let suite = "TokenBar.Status." + UUID().uuidString

@@ -109,8 +109,8 @@ if sys.platform == 'win32' and not OC.exists():
     OC = Path(os.environ.get('APPDATA', HOME / 'AppData/Roaming')) / 'opencode/opencode.db'
 warnings = set()
 PARSER_VERSIONS = {
-    'codex': 2,
-    'claude': 3,
+    'codex': 3,
+    'claude': 4,
     'codebuddy': 2,
     'workbuddy': 2,
     'copilot': 2,
@@ -351,10 +351,10 @@ def _sig_four(nums):
     return _AGENT._sig_four(nums)
 
 
-def parse_codex_file(lines, path, file_id, cut_ts, existing_legacy_by_sid):
+def parse_codex_file(lines, path, file_id, cut_ts, existing_legacy_by_sid, cache_checks=None):
     return _AGENT.parse_codex_lines(
         lines, path, file_id, cut_ts, existing_legacy_by_sid=existing_legacy_by_sid,
-        normalize_fn=normalize, inclusive_cut=False,
+        normalize_fn=normalize, inclusive_cut=False, cache_checks=cache_checks,
     )
 
 
@@ -419,6 +419,7 @@ def scan(db, cut, pending, extra_agy=_UNSET, warnings_set=None):
             fdev = str(getattr(fst, 'st_dev', ''))
             fino = str(getattr(fst, 'st_ino', ''))
             file_tail = []
+            cache_checks = {}
             legacy_add = []
             legacy_del = []
             bad_count = 0
@@ -449,7 +450,7 @@ def scan(db, cut, pending, extra_agy=_UNSET, warnings_set=None):
                             pending_tail = True
                 if app == 'codex':
                     file_tail, legacy_add, legacy_del, bad_count = parse_codex_file(
-                        raw_lines, path, file_id, cut_ts, existing_legacy_by_sid
+                        raw_lines, path, file_id, cut_ts, existing_legacy_by_sid, cache_checks
                     )
                     if pending_tail:
                         legacy_del = []
@@ -467,6 +468,9 @@ def scan(db, cut, pending, extra_agy=_UNSET, warnings_set=None):
                                 row = format_row(app, *item)
                                 if row:
                                     file_tail.append(row)
+                                    if app == 'claude':
+                                        _AGENT.record_cache_check(cache_checks, row[0], row[1], app,
+                                                                  row[3], obj['message']['usage'])
                         except (json.JSONDecodeError, UnicodeDecodeError, KeyError, ValueError, TypeError, AttributeError):
                             bad_count += 1
             status = 'partial' if bad_count else ('pending_tail' if pending_tail else 'ok')
@@ -477,7 +481,7 @@ def scan(db, cut, pending, extra_agy=_UNSET, warnings_set=None):
             pending['files'].append(dict(
                 app=app, file_id=file_id, prev_gen=prev_gen,
                 state_row=state_row, scanned_row=scanned_row,
-                tail=file_tail, legacy_add=legacy_add, legacy_del=legacy_del,
+                tail=file_tail, legacy_add=legacy_add, legacy_del=legacy_del, cache_checks=cache_checks,
             ))
         except (OSError, ValueError, KeyError, TypeError):
             warn.add(app)
@@ -921,6 +925,15 @@ def main(zone=None, labels=True):
 def snapshot(db, zone, labels):
     run_warnings = set()
     db.executescript("""create table if not exists tail(id primary key,t,app,model,sid,i,o,r,w);
+        create table if not exists tail_cache_evidence(
+            tail_id text primary key references tail(id) on delete cascade,
+            verified_read integer not null, verified_write integer not null
+        );
+        create trigger if not exists invalidate_tail_cache after update on tail
+        when old.r > 0 or old.w > 0
+        begin
+            delete from tail_cache_evidence where tail_id=old.id;
+        end;
         create table if not exists scanned(id primary key,modified);
         create table if not exists baseline(id primary key,data);
         create table if not exists scan_state(
@@ -1018,6 +1031,12 @@ def snapshot(db, zone, labels):
                        where excluded.t >= tail.t""",
                     b['tail'],
                 )
+                # Only the winning event gets evidence. A later invalid update clears it via the trigger.
+                db.executemany(
+                    """insert or replace into tail_cache_evidence
+                       select id, ?, ? from tail where id=? and t=?""",
+                    ((read, write, key, t) for (key, t), (read, write) in b['cache_checks'].items()),
+                )
             if b['legacy_add']:
                 db.executemany('insert or replace into codex_legacy values(?,?,?,?,?,?)', b['legacy_add'])
             db.execute('insert or replace into scan_state values(?,?,?,?,?,?,?,?,?,?)', b['state_row'])
@@ -1041,8 +1060,8 @@ def snapshot(db, zone, labels):
         rows = group_days(rows,zone)
         rows.extend(remote_rows(db,seen,zone))
         sources = list_remote_sources(db, zone)
-        tail = db.execute('select id,t,app,model,sid,i,o,r,w from tail').fetchall()
-        tail_rows = group_days(((t,a,m,s,1,*v) for _,t,a,m,s,*v in tail),zone)
+        # Stream both passes inside the same transaction instead of retaining every event in memory.
+        tail_rows = group_days(db.execute('select t,app,model,sid,1,i,o,r,w from tail'), zone)
         rows = [[*r[:9], r[9] if len(r)>9 else 'local', False] for r in rows]
         tail_start = len(rows)
         rows.extend([*r[:9], 'local', False] for r in tail_rows)
@@ -1052,6 +1071,10 @@ def snapshot(db, zone, labels):
                 now = int(time.time())
                 meta.save(db, now)
                 projects.reconcile(db, observed, meta, digest(before), digest(after), now)
+                tail = db.execute("""select t.id,t.t,t.app,t.model,t.sid,t.i,t.o,t.r,t.w,
+                                            e.verified_read,e.verified_write
+                                     from tail t left join tail_cache_evidence e on e.tail_id=t.id
+                                     where t.app in ('claude','codebuddy','workbuddy','codex')""")
                 rows, catalog = projects.annotate(db, meta, rows, tail, [], tail_start, zone)
             except Exception:
                 db.execute('rollback to attribution')
@@ -1060,6 +1083,12 @@ def snapshot(db, zone, labels):
             db.execute('release attribution')
         if meta is None:
             rows = [[*r[:9],r[9] if len(r)>9 else 'local',False,''] for r in rows]
+            # Project metadata is optional. Retain verified volume at session granularity.
+            verified = group_days(db.execute("""select t.t,t.app,t.model,t.sid,0,0,0,e.verified_read,e.verified_write
+                                                from tail_cache_evidence e join tail t on t.id=e.tail_id"""), zone)
+            by_session = {tuple(row[:4]): row[7:9] for row in verified}
+            for row in rows[tail_start:]:
+                row.extend(by_session.get(tuple(row[:4]), ()))
     builtin_models, builtin_aliases = load_builtin_prices(run_warnings)
     rates, aliases, canonical = resolve_pricing((r[2] for r in rows), prices, builtin_models, builtin_aliases)
     # Keep fallback separate so unmatched models remain identifiable in Pricing.

@@ -132,13 +132,23 @@ struct Dashboard: View {
                 .frame(maxWidth: .infinity).frame(height: 18)
                 .contentShape(Rectangle())
             }.buttonStyle(.plain)
+            .overlay(alignment: .leading) {
+                if store.expanded {
+                    Button(store.cacheDetails ? "返回排行" : "缓存价格差估算",
+                           systemImage: store.cacheDetails ? "chevron.left" : "arrow.left.arrow.right") {
+                        store.cacheDetails.toggle()
+                    }.buttonStyle(.borderless).controlSize(.small)
+                }
+            }
             .overlay(alignment: .trailing) {
                 if store.expanded {
                     Button("生成报告", systemImage: "doc.text") { store.openReport() }
                         .buttonStyle(.borderless).controlSize(.small)
                 }
             }
-            if store.expanded {
+            if store.expanded && store.cacheDetails {
+                CacheBreakdown(store: store, metrics: report.cache)
+            } else if store.expanded {
                 Ranking(store: store, report: report)
                 HStack {
                     if total.unknown > 0 {
