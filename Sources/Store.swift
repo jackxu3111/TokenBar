@@ -382,7 +382,8 @@ struct RemoteActionError: LocalizedError, Sendable {
         self.defaults = defaults
         self.script = script
         self.statusURL = statusURL ?? (automatic ? URL.applicationSupportDirectory.appending(path: "TokenBar/status.json") : nil)
-        overrides = (try? JSONDecoder().decode([String: [Double]].self, from: defaults.data(forKey: "rates") ?? Data())) ?? [:]
+        let savedRates = (try? JSONDecoder().decode([String: [Double]].self, from: defaults.data(forKey: "rates") ?? Data())) ?? [:]
+        overrides = savedRates.filter { $0.value.count == 4 && $0.value.allSatisfy { $0 >= 0 && $0 < 1e9 } }
         persistProjectLabels = defaults.object(forKey: "persistProjectLabels") as? Bool ?? true
         let storedAliases = defaults.data(forKey: "projectAliases") ?? Data()
         let aliases = (try? JSONDecoder().decode([String: String].self, from: storedAliases)) ?? [:]
@@ -437,7 +438,9 @@ struct RemoteActionError: LocalizedError, Sendable {
         let calendar = self.calendar
         let day = dayKey(updated, calendar: calendar)
         guard snapshot.today == nil || snapshot.today == day else { return }
-        let week = periodReport(ReportPeriod.thisWeek.dates(through: updated, calendar: calendar))
+        let dates = ReportPeriod.thisWeek.dates(through: updated, calendar: calendar)
+        let week = snapshot.statusTotals(from: dayKey(dates.lowerBound, calendar: calendar), through: day,
+                                         source: source, included: automaticAgents ? nil : manualAgents, overrides: overrides)
         let summary = StatusSummary(date: day, timezone: zone.identifier,
                                     today_tokens: week.currentDay.tokens, week_tokens: week.sum.tokens,
                                     today_cost_usd: week.currentDay.cost, week_cost_usd: week.sum.cost,
@@ -445,7 +448,15 @@ struct RemoteActionError: LocalizedError, Sendable {
         do {
             let encoder = JSONEncoder()
             encoder.dateEncodingStrategy = .iso8601
-            try encoder.encode(summary).write(to: statusURL, options: .atomic)
+            let bytes = try encoder.encode(summary)
+            let temp = statusURL.deletingLastPathComponent().appendingPathComponent(".status-\(UUID().uuidString)")
+            guard FileManager.default.createFile(atPath: temp.path, contents: nil,
+                                                 attributes: [.posixPermissions: 0o600]) else {
+                throw CocoaError(.fileWriteUnknown)
+            }
+            defer { try? FileManager.default.removeItem(at: temp) }
+            try bytes.write(to: temp)
+            guard rename(temp.path, statusURL.path) == 0 else { throw CocoaError(.fileWriteUnknown) }
         } catch {
             if self.error.isEmpty { self.error = "无法保存本地用量摘要" }
         }

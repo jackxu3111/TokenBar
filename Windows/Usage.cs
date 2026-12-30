@@ -248,12 +248,26 @@ namespace TokenBar
                                     Dictionary<string, double[]> custom)
         {
             var day = DateTime.ParseExact(today, "yyyy-MM-dd", CultureInfo.InvariantCulture);
-            var report = PeriodReport(UsageDigest.Monday(day), day, source, included, custom);
+            string start = UsageDigest.Monday(day).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+            var currentDay = new Total();
+            var week = new Total();
+            foreach (var row in rows)
+            {
+                string date = (string)row[0];
+                if (String.CompareOrdinal(date, start) < 0 || String.CompareOrdinal(date, today) > 0) continue;
+                if (included != null && !included.Contains((string)row[1])) continue;
+                string origin = row.Length > 9 && row[9] != null ? row[9].ToString() : "local";
+                if (!String.IsNullOrEmpty(source) && source != origin) continue;
+                PriceSource kind;
+                var rate = ResolveRate(this, custom, (string)row[2], out kind);
+                week.Add(row, rate, kind);
+                if (date == today) currentDay.Add(row, rate, kind);
+            }
             return new
             {
                 version = 1, date = today, timezone = zone,
-                today_tokens = report.Today.Tokens, week_tokens = report.Sum.Tokens,
-                today_cost_usd = report.Today.Cost, week_cost_usd = report.Sum.Cost,
+                today_tokens = currentDay.Tokens, week_tokens = week.Tokens,
+                today_cost_usd = currentDay.Cost, week_cost_usd = week.Cost,
                 updated_at = updatedUtc.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture)
             };
         }

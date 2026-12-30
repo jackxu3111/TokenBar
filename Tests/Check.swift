@@ -401,11 +401,13 @@ private extension Check {
         let path = probe.appendingPathExtension("json")
         let suite = "TokenBar.Status." + UUID().uuidString
         let defaults = UserDefaults(suiteName: suite)!
+        defaults.set(try JSONEncoder().encode(["bad": [1.0], "negative": [-1,1,1,1], "free": [0,0,0,0]]), forKey: "rates")
         defer {
             defaults.removePersistentDomain(forName: suite)
             try? FileManager.default.removeItem(at: path)
         }
         let store = Store(fx: fx, automatic: false, defaults: defaults, script: probe, statusURL: path)
+        precondition(store.overrides == ["free": [0,0,0,0]])
         store.setAgents(["codex"])
         precondition(!FileManager.default.fileExists(atPath: path.path))
         let json = """
@@ -421,6 +423,8 @@ private extension Check {
         await store.refresh(allowAutoRemoteSync: false)
         func read() throws -> [String: Any] {
             let bytes = try Data(contentsOf: path)
+            let attributes = try FileManager.default.attributesOfItem(atPath: path.path)
+            precondition((attributes[.posixPermissions] as? NSNumber)?.intValue == 0o600)
             precondition(!String(decoding: bytes, as: UTF8.self).contains("private"))
             let record = try JSONSerialization.jsonObject(with: bytes) as! [String: Any]
             precondition(Set(record.keys) == ["version", "date", "timezone", "updated_at", "today_tokens",

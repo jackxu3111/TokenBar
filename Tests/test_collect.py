@@ -75,6 +75,7 @@ class StatusTest(unittest.TestCase):
                               date='2026-03-08', updated_at='2026-03-08T09:59:00Z')['stale'])
         for invalid in [dict(timezone='../private'), dict(timezone='Missing/Zone'), dict(version=2),
                         dict(updated_at=1), dict(updated_at=before), dict(week_cost_usd=float('inf')),
+                        dict(week_tokens=1499), dict(week_cost_usd=0.14),
                         dict(today_tokens=True), dict(today_tokens=-1), dict(week_tokens=2**63)]:
             self.assertEqual(read(before, **invalid), {'state': 'unavailable', 'stale': True})
         for raw in [b'{', b'\xff', b' ' * 4097]:

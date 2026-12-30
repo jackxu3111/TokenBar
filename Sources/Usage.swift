@@ -241,6 +241,20 @@ struct Snapshot: Decodable, Sendable {
     var sources: [RemoteSource] = []
     var today: String?
 
+    // Status updates only need two totals, even when the dashboard is grouped by project.
+    func statusTotals(from start: String, through end: String, source: String, included: Set<String>?,
+                      overrides: [String: [Double]]) -> (currentDay: Total, sum: Total) {
+        var currentDay = Total(), sum = Total()
+        for row in rows where row.day >= start && row.day <= end {
+            guard source.isEmpty || row.source == source, included?.contains(row.app) ?? true else { continue }
+            let (rate, kind) = resolveRate(for: row.model, prices: prices, overrides: overrides,
+                                           aliases: aliases, canonicalModels: canonicalModels)
+            sum.add(row, rate: rate, source: kind)
+            if row.day == end { currentDay.add(row, rate: rate, source: kind) }
+        }
+        return (currentDay, sum)
+    }
+
     func remoteTodayTokens(calendar: Calendar) -> [String: Int] {
         let day = today ?? dayKey(.now, calendar: calendar)
         let remoteRows = rows.filter { $0.day == day && $0.source != "local" }

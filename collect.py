@@ -58,6 +58,8 @@ def read_status(path, now=None):
                 raise ValueError
             result[period + '_tokens'] = tokens
             result[period + '_cost_usd'] = cost
+        if result['today_tokens'] > result['week_tokens'] or result['today_cost_usd'] > result['week_cost_usd']:
+            raise ValueError
         stale = not 0 <= age < 600 or day != now.astimezone(zone).date() or day != updated.astimezone(zone).date()
         result.update(state='stale' if stale else 'ok', stale=stale)
         return result
