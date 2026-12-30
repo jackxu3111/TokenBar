@@ -6,16 +6,18 @@ TokenBar 通过统一的 **远程来源（Remote Sources）** 接口接入任意
 
 ## 隐私与离线说明
 
-- 只同步匿名事件哈希、会话哈希、时间戳、智能体标识、模型名与 4 项 Token 计数（普通输入、输出、缓存读取、缓存写入）。
-- **不会**上传或存储对话正文、提示词、回复、本地文件路径、用户名或主机名。
+- 远端同步只输出匿名事件哈希、会话哈希、时间戳、智能体标识、模型名与 4 项 Token 计数（普通输入、输出、缓存读取、缓存写入），**不会**上传对话正文、提示词、回复、本地文件路径、用户名或主机名。
+- 本机连接配置（SSH 目标、私钥路径、HTTP 接口地址）保存在本地 `usage.sqlite` 以便同步；通用快照仅包含脱敏后的展示摘要（隐去 URL query 与私钥路径），编辑详情按需读取。
+- HTTP Bearer 令牌**不以明文存入 `usage.sqlite`**：macOS 存入系统钥匙串（Keychain），Windows 使用 DPAPI 加密后写入独立文件 `remote_secrets.json`（Linux 使用 `0600` 权限的 `remote_secrets.json`），并与来源 origin 强绑定。
 - 同步后的记录缓存在本机 `usage.sqlite` 中。服务器关机或断网时仍可查看历史，切换统计时区也能离线重新换日。
 - 远程来源默认以 `remote_agent.py` 导出（纯 Python 3.9+ 标准库，零第三方依赖），同步支持 Claude Code、Codex、OpenCode、Antigravity、Gemini CLI、GitHub Copilot、CodeBuddy、WorkBuddy 与 Grok Build。
+- 若服务器上存在额外 Antigravity 日志目录，可通过环境变量 `TOKENBAR_AGY_DIR` 指定本机绝对路径（不支持网络路径或 `sources.json`）。
 
 ---
 
 ## 方式一：SSH 拉取（推荐 · 免安装、免开端口）
 
-适合所有已经能通过 SSH 免密登录的 Linux / macOS 服务器或跳板机。TokenBar 会直接把内置的 `remote_agent.py` 通过 SSH 标准输入送到远端只读执行，无需在服务器上常驻进程或开放防火墙端口。
+适合所有已经能通过 SSH 免密登录的 Linux / macOS 服务器或跳板机。TokenBar 会直接把内置的 `remote_agent.py` 通过 SSH 标准输入交给 `python3 -I -B -`（隔离模式、禁用字节码缓存、禁用 TTY）在远端只读执行，无需在服务器上常驻进程或开放防火墙端口。
 
 ### 1. 确认免密登录与 Python 版本
 
@@ -32,7 +34,7 @@ ssh -o BatchMode=yes dev@your-server python3 --version
 1. 打开 TokenBar → **设置** → **远程来源** → **管理** → **+ 添加**。
 2. **自定义名称**：填写方便辨识的名字，例如 `公司 GPU 机`。
 3. **接入方式**：选择 **SSH 拉取**。
-4. 填写 **SSH 目标**（`dev@your-server` 或 `~/.ssh/config` 别名）、端口（默认 `22`）、远程 Python 命令（默认 `python3`）及可选私钥路径。
+4. 填写 **SSH 目标**（`dev@your-server` 或 `~/.ssh/config` 别名）、可选端口（留空沿用 SSH 配置，填写需为 `1–65535`）、远程 Python 命令（默认 `python3`，仅支持命令名或 POSIX 绝对路径）及可选私钥路径。
 5. 点击 **测试连接** 确认读取到的记录数与智能体列表。
 6. 点击 **保存并同步**。
 
@@ -55,7 +57,7 @@ echo "保存你的令牌: $TOKENBAR_TOKEN"
 TOKENBAR_TOKEN="$TOKENBAR_TOKEN" python3 remote_agent.py --serve --host 127.0.0.1 --port 8765
 ```
 
-如需临时让局域网/Tailscale 访问，可把 `--host` 改为内网 IP 或 `0.0.0.0`（强烈建议同时设置 `TOKENBAR_TOKEN` 并通过 HTTPS/Tailscale 保护传输）。
+如需让局域网 / Tailscale 访问，可把 `--host` 改为内网 IP 或 `0.0.0.0`：**非回环监听默认强制要求设置 `TOKENBAR_TOKEN` 环境变量**（避免令牌出现在命令行进程列表中），否则服务拒绝启动；强烈建议通过 HTTPS 反代或 Tailscale 保护传输。如在完全隔离环境确需跳过鉴权，必须显式附加 `--allow-unauthenticated`。
 
 ### 2. 可选：systemd 守护进程示例
 
@@ -94,7 +96,10 @@ curl -H "Authorization: Bearer 替换为你的随机令牌" http://127.0.0.1:876
 4. 填写接口地址（例如 `https://usage.example.com/v1/usage`）与可选 **Bearer 令牌**。
 5. 点击 **测试连接** → **保存并同步**。
 
-> 编辑已有 HTTP 来源时，令牌输入框留空表示保留原令牌；勾选「清除已保存的令牌」可移除令牌。
+> 安全规则：
+> - 客户端**拒绝所有 HTTP 自动重定向**，请填写最终接口地址。
+> - 公网接口携带 Bearer 令牌时**必须使用 HTTPS**；本机回环（`localhost` / `127.0.0.1` / `::1`）直接放行；内网（RFC1918 / 链路本地 / IPv6 ULA）与 Tailscale（`100.64.0.0/10`）明文 HTTP 携带令牌需显式勾选「允许内网 / Tailscale 明文 HTTP 传输令牌」。
+> - 编辑已有 HTTP 来源时，令牌输入框留空仅在**同 origin** 下保留原令牌；修改主机、端口或协议时必须重新输入令牌或勾选「清除已保存的令牌」。
 
 ---
 
@@ -181,8 +186,10 @@ ssh dev@your-server 'python3 -' < remote_agent.py > snapshot.json
 ```
 
 字段兼容说明：
+- 对象数组格式中每条事件**必须提供非空且稳定的 `id` 字段**（禁止省略或依赖数组下标）；`session` 可选，缺失时在会话榜归入「会话未知」。
 - `id` 与 `session` 可传原始字符串，TokenBar 入库时会自动做 SHA-256 前 16 位哈希。
 - 字段别名兼容：`agent`/`app`、`timestamp`/`t`（ISO 8601 或 Unix 秒/毫秒）、`session`/`sid`、`input`/`input_tokens`、`output`/`output_tokens`、`cache_read`/`cache_read_tokens`、`cache_write`/`cache_write_tokens`。
+- `schema` 字段若提供则必须为 `tokenbar.remote.v1`。
 
 使用 `curl` 自检接口：
 
