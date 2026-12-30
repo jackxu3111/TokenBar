@@ -149,6 +149,7 @@ namespace TokenBar
             prefs.manual = ids != null;
             if (ids != null) prefs.selected = ids.Distinct().ToList();
             ValidateFilters();
+            PublishStatus();
             Save(); Render();
         }
         void SettingsPage()

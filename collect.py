@@ -1,4 +1,91 @@
 """Local usage importer. Never persist prompts, responses, credentials or project paths."""
+import math
+import os
+import stat
+import sys
+
+
+def _data_directory():
+    home = os.path.expanduser('~')
+    if sys.platform == 'win32':
+        parent = os.environ.get('LOCALAPPDATA', os.path.join(home, 'AppData', 'Local'))
+    else:
+        parent = os.path.join(home, 'Library', 'Application Support')
+    return os.path.join(parent, 'TokenBar')
+
+
+def read_status(path, now=None):
+    """Read only the GUI's bounded, versioned summary. Never echo unknown fields."""
+    try:
+        if not stat.S_ISREG(os.lstat(path).st_mode):
+            raise ValueError
+        with open(path, 'rb') as stream:
+            raw = stream.read(4097)
+    except FileNotFoundError:
+        return dict(state='uninitialized', stale=True)
+    except (OSError, ValueError):
+        return dict(state='unavailable', stale=True)
+
+    import datetime as dt
+    import json
+    from zoneinfo import ZoneInfo
+    try:
+        if len(raw) > 4096:
+            raise ValueError
+        data = json.loads(raw.decode('utf-8-sig'))
+        if not isinstance(data, dict) or type(data['version']) is not int or data['version'] != 1:
+            raise ValueError
+        day = dt.date.fromisoformat(data['date'])
+        zone_id = data['timezone']
+        if not isinstance(zone_id, str) or not zone_id.isascii() or not zone_id.isprintable() or len(zone_id) > 128:
+            raise ValueError
+        zone = None if zone_id == 'local' else ZoneInfo(zone_id)
+        if not isinstance(data['updated_at'], str):
+            raise ValueError
+        updated = dt.datetime.fromisoformat(data['updated_at'].replace('Z', '+00:00'))
+        if updated.tzinfo is None:
+            raise ValueError
+        now = now or dt.datetime.now(dt.timezone.utc)
+        age = (now - updated).total_seconds()
+        result = dict(version=1, date=day.isoformat(), timezone=zone_id,
+                      updated_at=updated.astimezone(dt.timezone.utc).isoformat().replace('+00:00', 'Z'))
+        for period in ('today', 'week'):
+            tokens = data[period + '_tokens']
+            cost = data[period + '_cost_usd']
+            if type(tokens) is not int or not 0 <= tokens < 2**63:
+                raise ValueError
+            if type(cost) not in (int, float) or not math.isfinite(cost) or cost < 0:
+                raise ValueError
+            result[period + '_tokens'] = tokens
+            result[period + '_cost_usd'] = cost
+        stale = not 0 <= age < 600 or day != now.astimezone(zone).date() or day != updated.astimezone(zone).date()
+        result.update(state='stale' if stale else 'ok', stale=stale)
+        return result
+    except (OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError):
+        return dict(state='unavailable', stale=True)
+
+
+def print_status(as_json):
+    summary = read_status(os.path.join(_data_directory(), 'status.json'))
+    if as_json:
+        import json
+        print(json.dumps(summary, separators=(',', ':')))
+    elif summary['stale']:
+        print('TokenBar ' + summary['state'])
+    else:
+        print('Today {today_tokens:,} ${today_cost_usd:.2f} | Week {week_tokens:,} ${week_cost_usd:.2f}'.format(**summary))
+
+
+# The prompt path stops before argparse, SQLite, remote_agent and all log probes.
+if __name__ == '__main__' and any(flag in sys.argv[1:] for flag in ('--status', '--plain', '--json')):
+    flags = sorted(sys.argv[1:])
+    if flags not in (['--status'], ['--plain', '--status'], ['--json', '--status']):
+        print('usage: collect.py --status [--plain | --json]', file=sys.stderr)
+        sys.exit(2)
+    print_status('--json' in flags)
+    sys.exit(0)
+
+
 import argparse
 from collections import Counter, defaultdict
 from contextlib import closing
@@ -6,20 +93,16 @@ import datetime as dt
 import hashlib
 import importlib.util
 import json
-import math
 import ntpath
-import os
 from pathlib import Path
 import re
 import sqlite3
-import sys
 import time
 import urllib.parse
 from zoneinfo import ZoneInfo
 
 HOME = Path.home()
-ROOT = (Path(os.environ.get('LOCALAPPDATA', HOME / 'AppData/Local')) / 'TokenBar'
-        if sys.platform == 'win32' else HOME / 'Library/Application Support/TokenBar')
+ROOT = Path(_data_directory())
 CC = HOME / '.cc-switch/cc-switch.db'
 OC = HOME / '.local/share/opencode/opencode.db'
 if sys.platform == 'win32' and not OC.exists():
@@ -987,8 +1070,8 @@ def snapshot(db, zone, labels):
                           canonicalModels=canonical, sources=sources, warnings=sorted(run_warnings))))
 
 
-if __name__=='__main__':
-    parser = argparse.ArgumentParser()
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(epilog='Read desktop cache only: collect.py --status [--plain | --json]')
     parser.add_argument('zone', nargs='?', default='local')
     parser.add_argument('--no-project-labels', action='store_true')
     args = parser.parse_args()

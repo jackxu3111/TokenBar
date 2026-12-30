@@ -172,6 +172,7 @@ namespace TokenBar
             if (next == source) return;
             source = next;
             ValidateFilters();
+            PublishStatus();
             Render();
         }
         void Overview(Report r)

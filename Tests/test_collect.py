@@ -15,6 +15,73 @@ from contextlib import closing, redirect_stdout
 from io import StringIO
 
 
+class StatusTest(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        self.path = self.root / 'Library/Application Support/TokenBar/status.json'
+        self.sample = dict(version=1, date='2026-06-01', timezone='Asia/Shanghai',
+                           today_tokens=1500, today_cost_usd=0.15, week_tokens=2500, week_cost_usd=0.35,
+                           updated_at='2026-06-01T15:59:59Z')
+
+    def test_status_cli_only_needs_the_cache(self):
+        # Copy the entry point alone so any attempted collector import also fails.
+        script = self.root / 'collect.py'
+        shutil.copy(c.__file__, script)
+        env = dict(os.environ, HOME=str(self.root), LOCALAPPDATA=str(self.path.parents[1]))
+        def run(*args):
+            return subprocess.run([sys.executable, '-IB', str(script), *args], env=env, cwd=self.root,
+                                  capture_output=True, text=True, timeout=5)
+
+        missing = run('--status', '--json')
+        self.assertEqual(missing.returncode, 0, missing.stderr)
+        self.assertEqual(json.loads(missing.stdout), {'state': 'uninitialized', 'stale': True})
+        self.assertFalse(self.path.parent.exists())
+        self.path.parent.mkdir(parents=True)
+        now = c.dt.datetime.now(c.dt.timezone.utc)
+        data = dict(self.sample, date=now.date().isoformat(), timezone='UTC', updated_at=now.isoformat(),
+                    session='private', endpoint='private', token='private')
+        self.path.write_text(json.dumps(data))
+        original = self.path.stat().st_mtime_ns
+        result = json.loads(run('--status', '--json').stdout)
+        self.assertEqual(set(result), set(self.sample) | {'state', 'stale'})
+        self.assertEqual((result['state'], result['stale']), ('ok', False))
+        self.assertNotIn('private', json.dumps(result))
+        for args in [('--status',), ('--status', '--plain')]:
+            self.assertEqual(run(*args).stdout, 'Today 1,500 $0.15 | Week 2,500 $0.35\n')
+        for args in [('--json',), ('--status', '--plain', '--json'), ('--status', 'UTC')]:
+            self.assertEqual(run(*args).returncode, 2)
+        self.assertEqual(self.path.stat().st_mtime_ns, original)
+        self.assertEqual(list(self.path.parent.iterdir()), [self.path])
+        old = now - c.dt.timedelta(days=1)
+        self.path.write_text(json.dumps(dict(data, date=old.date().isoformat(), updated_at=old.isoformat())))
+        self.assertEqual(run('--status').stdout, 'TokenBar stale\n')
+
+    def test_status_midnight_expiration_and_validation(self):
+        self.path.parent.mkdir(parents=True)
+        def read(at, **changes):
+            self.path.write_text(json.dumps(dict(self.sample, **changes)))
+            return c.read_status(self.path, c.dt.datetime.fromisoformat(at + '+00:00'))
+
+        before = '2026-06-01T15:59:59'
+        self.assertFalse(read(before)['stale'])
+        self.assertTrue(read('2026-06-01T16:00:00')['stale'])
+        self.assertFalse(read('2026-06-01T16:00:00', timezone='UTC')['stale'])
+        self.assertFalse(read(before, updated_at='2026-06-01T15:50:00Z')['stale'])
+        self.assertTrue(read(before, updated_at='2026-06-01T15:49:59Z')['stale'])
+        self.assertTrue(read(before, updated_at='2026-06-01T16:00:00Z')['stale'])
+        self.assertFalse(read('2026-03-08T10:01:00', timezone='America/Los_Angeles',
+                              date='2026-03-08', updated_at='2026-03-08T09:59:00Z')['stale'])
+        for invalid in [dict(timezone='../private'), dict(timezone='Missing/Zone'), dict(version=2),
+                        dict(updated_at=1), dict(updated_at=before), dict(week_cost_usd=float('inf')),
+                        dict(today_tokens=True), dict(today_tokens=-1), dict(week_tokens=2**63)]:
+            self.assertEqual(read(before, **invalid), {'state': 'unavailable', 'stale': True})
+        for raw in [b'{', b'\xff', b' ' * 4097]:
+            self.path.write_bytes(raw)
+            self.assertEqual(c.read_status(self.path)['state'], 'unavailable')
+
+
 @patch.dict(c.os.environ, TOKENBAR_AGY_DIR='')
 class UsageTest(unittest.TestCase):
     def test_windows_optional_logs_zone_switch(self):

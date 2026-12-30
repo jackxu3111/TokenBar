@@ -11,7 +11,7 @@ app = Path(__file__).resolve().parents[1] / 'build/TokenBar-win-x64'
 with tempfile.TemporaryDirectory() as temp:
     root = Path(temp)
     env = dict(os.environ, USERPROFILE=temp, LOCALAPPDATA=str(root / 'Local'),
-               APPDATA=str(root / 'Roaming'), HOME=temp, TOKENBAR_AGY_DIR='')
+               APPDATA=str(root / 'Roaming'), HOME=temp, TOKENBAR_AGY_DIR='', TOKENBAR_SMOKE_STATUS='1')
     # Keep cwd outside system Temp so project path normalization accepts it.
     project_dir = app / 'smoke-fixture-repo'
     if project_dir.exists():
@@ -32,12 +32,22 @@ with tempfile.TemporaryDirectory() as temp:
         assert len(pid) == 16 and all(c in '0123456789abcdef' for c in pid), data['rows'][0]
         assert pid in data['projects'] and data['projects'][pid]['name'] == 'smoke-fixture-repo', data['projects']
         settings = root / 'Local/TokenBar'
+        status = [str(app/'runtime/python.exe'), '-IB', 'collect.py', '--status', '--json']
+
+        def read_status():
+            return json.loads(subprocess.check_output(status, cwd=app, env=env, timeout=5))
+
+        assert read_status() == {'state': 'uninitialized', 'stale': True}
         (settings / 'options.json').write_text(json.dumps(dict(zone='UTC', chinese='1', cost='1', fx='7.25')))
         (settings / 'prices.json').write_text(json.dumps({'bad': [1], 'valid': [1, 2, 3, 4]}))
         views = ('compact', 'expanded', 'settings', 'zone', 'prices', 'remotes', 'projects', 'project-focus', 'projects-pinned', 'project-manager')
         for name in views:
             (app.parent / (name+'-windows.png')).unlink(missing_ok=True)
         subprocess.run([str(app/'TokenBar.exe'),'--smoke'],check=True,env=env,cwd=app,timeout=60)
+        summary = read_status()
+        assert summary['state'] == 'ok' and not summary['stale'] and summary['timezone'] == 'Asia/Shanghai'
+        assert summary['today_tokens'] == summary['week_tokens'] == 1500
+        assert abs(summary['today_cost_usd'] - .002) < 1e-9 and abs(summary['week_cost_usd'] - .002) < 1e-9
         for name in views:
             image = app.parent / (name+'-windows.png')
             assert image.stat().st_size > 1500, image

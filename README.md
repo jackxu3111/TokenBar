@@ -54,6 +54,55 @@ macOS 菜单栏本机用量看板。悬停在菜单栏水晶代币或用量数�
 - 设置价格中可按普通输入、输出、缓存读取、缓存写入填写每百万 Token 的美元单价。点保存后重算历史。自定义价优先，其次为 CC Switch 本地参考价（精确/候选），再其次是内置主流模型参考价（`builtin_prices.json` 精确/别名），最后是统一价。同名模型跨供应商合并，移除 Free 后缀。估值未考虑阶梯价、套餐或实际优惠。
 - 缓存命中率为读取缓存占全部输入的比例。不同工具的用量记录粒度可能为请求、消息或轮次。
 
+## 命令行查询用量
+
+首次启动桌面应用并成功刷新后，在源码目录运行 `python3 collect.py --status`。默认输出与 `--plain` 相同，例如 `Today 1,500 $0.15 | Week 2,500 $0.35`。脚本可以使用 `--json` 读取精确计数和未按分取整的美元估值。
+
+```sh
+# macOS，按实际安装位置调整路径
+/usr/bin/python3 -ISB "$HOME/Applications/TokenBar.app/Contents/Resources/collect.py" --status --json
+```
+
+```powershell
+# Windows，在解压后的 TokenBar 目录运行
+& ".\runtime\python.exe" -IB ".\collect.py" --status --plain
+```
+
+摘要跟随桌面应用的当前来源、设置中启用的智能体和自定义价格。今日从统计时区的午夜开始，本周从周一零点累计至本次刷新。看板的临时项目、单个智能体、历史日期和显示币种选择均独立于此摘要。
+
+应用在成功刷新后原子写入与 `usage.sqlite` 同目录的 `status.json`。缓存仅含 `version`、`date`、`timezone`、`today_tokens`、`today_cost_usd`、`week_tokens`、`week_cost_usd` 和 `updated_at`。偏好变动会重新计算，`updated_at` 保留上次成功采集的 UTC 时间。查询只读这份缓存，缺失时立即返回。
+
+JSON 查询额外返回 `state` 和 `stale`。仅在 `state=ok` 时使用当期数值。跨午夜、距刷新满 10 分钟或系统时间回拨到刷新前时，`state=stale`，JSON 保留原日期和数值，纯文本只显示 `TokenBar stale`。首次刷新前显示 `uninitialized`，缓存损坏或不可读时显示 `unavailable`。这些状态均以退出码 0 返回，参数错误返回 2。
+
+### macOS 状态栏集成
+
+**tmux** 在 `~/.tmux.conf` 中追加到右侧状态栏。
+
+```tmux
+set -ag status-right ' #(/usr/bin/python3 -ISB "$HOME/Applications/TokenBar.app/Contents/Resources/collect.py" --status --plain)'
+```
+
+**Starship** 在 `~/.config/starship.toml` 中加入以下模块。自定义顶层 `format` 时，在其中加入 `${custom.tokenbar}`。
+
+```toml
+[custom.tokenbar]
+command = '/usr/bin/python3 -ISB "$HOME/Applications/TokenBar.app/Contents/Resources/collect.py" --status --plain'
+when = true
+format = '[$output]($style) '
+style = 'cyan'
+```
+
+**Raycast** 将以下内容保存为 Script Commands 目录中的 `tokenbar.sh`，执行 `chmod +x tokenbar.sh`。
+
+```bash
+#!/bin/bash
+# @raycast.schemaVersion 1
+# @raycast.title TokenBar
+# @raycast.mode inline
+# @raycast.refreshTime 2m
+exec /usr/bin/python3 -ISB "$HOME/Applications/TokenBar.app/Contents/Resources/collect.py" --status --plain
+```
+
 ## 数据边界与隐私
 
 原始对话留在本机，统计缓存中包含模型、哈希标识及用量。分享截图时请留意项目名称、用量和会话信息。不要将数据库、日志、凭据或个人配置提交到仓库。

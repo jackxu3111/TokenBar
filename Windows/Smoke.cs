@@ -12,6 +12,49 @@ namespace TokenBar
     {
         static bool Near(double a, double b) => Math.Abs(a - b) <= 1e-8 + 1e-12 * Math.Max(1, Math.Abs(b));
 
+        bool CheckStatus()
+        {
+            var sample = new Snapshot
+            {
+                today = "2026-03-08",
+                prices = new Dictionary<string, double[]> { { "*", new[] { 1d, 1d, 1d, 1d } } },
+                aliases = new Dictionary<string, string> { { "variant", "base" } },
+                rows = new[]
+                {
+                    new object[] { "2026-03-01", "codex", "variant", "private", 1, 9000000, 0, 0, 0 },
+                    new object[] { "2026-03-02", "codex", "variant", "private", 1, 1000000, 0, 0, 0 },
+                    new object[] { "2026-03-08", "codex", "variant", "private", 1, 1000000, 500000, 100000, 50000 },
+                    new object[] { "2026-03-08", "claude", "other", "private", 1, 7, 0, 0, 0 },
+                    new object[] { "2026-03-08", "codex", "variant", "private", 1, 100000, 0, 0, 0, "private-remote" },
+                    new object[] { "2026-03-09", "codex", "variant", "private", 1, 9000000, 0, 0, 0 }
+                }
+            };
+            var prices = new Dictionary<string, double[]> { { "base", new[] { 2d, 4d, 1d, 6d } } };
+            var updated = new DateTime(2026, 3, 8, 15, 30, 0, DateTimeKind.Utc);
+            var agents = new HashSet<string> { "codex" };
+            string path = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N") + ".json");
+            try
+            {
+                Dictionary<string, object> Read(string origin, HashSet<string> included)
+                {
+                    WriteStatus(path, sample.StatusSummary("Asia/Shanghai", updated, origin, included, prices));
+                    return Json.Deserialize<Dictionary<string, object>>(File.ReadAllText(path));
+                }
+                var local = Read("local", agents);
+                if (local.Count != 8 || File.ReadAllText(path).Contains("private")) return false;
+                if ((string)local["date"] != "2026-03-08" || (string)local["updated_at"] != "2026-03-08T15:30:00Z") return false;
+                if (Convert.ToInt64(local["today_tokens"]) != 1650000 || Convert.ToInt64(local["week_tokens"]) != 2650000) return false;
+                if (!Near(Convert.ToDouble(local["today_cost_usd"]), 4.4) || !Near(Convert.ToDouble(local["week_cost_usd"]), 6.4)) return false;
+                if (Convert.ToInt64(Read("", agents)["today_tokens"]) != 1750000) return false;
+                if (Convert.ToInt64(Read("", new HashSet<string>())["week_tokens"]) != 0) return false;
+                sample.today = "2026-03-09";
+                updated = updated.AddMinutes(30);
+                var monday = Read("", null);
+                return Convert.ToInt64(monday["week_tokens"]) == 9000000 && Convert.ToInt64(monday["today_tokens"]) == 9000000;
+            }
+            finally { File.Delete(path); }
+        }
+
         bool CheckRemoteHealth()
         {
             var sample = new Snapshot
@@ -50,6 +93,7 @@ namespace TokenBar
         int Smoke()
         {
             if (!CheckRemoteHealth()) return 75;
+            if (!CheckStatus()) return 76;
             if (prefs.zone != "UTC" || !prefs.chinese || !prefs.cost || prefs.fx != 7.25) return 8;
             if (!prefs.projectLabels || group != 3 || projectScope != null) return 11;
             var legacyPrefs = Json.Deserialize<Preferences>("{\"zone\":\"UTC\",\"chinese\":true}");
@@ -134,6 +178,14 @@ namespace TokenBar
             if (Math.Abs(Current().Sum.Cost - .004) > 1e-8) return 68;
             custom["demo-model"] = new[] { 1d, 2d, 0d, 0d };
             if (Math.Abs(Current().Sum.Cost - .002) > 1e-8) return 5;
+            // smoke.py provides an isolated profile and reads this value with the bundled CLI.
+            if (Environment.GetEnvironmentVariable("TOKENBAR_SMOKE_STATUS") == "1")
+            {
+                lastZone = prefs.zone;
+                lastCollectionUtc = DateTime.UtcNow;
+                Save(true);
+                lastCollectionUtc = null;
+            }
             custom.Clear();
             group = 2;
             data.rows[0][3] = "abc";

@@ -69,6 +69,7 @@ namespace TokenBar
         int refreshGen = 0;
         readonly Dictionary<string, ProjectInfo> memoryLabels = new Dictionary<string, ProjectInfo>();
         DateTime? selected;
+        DateTime? lastCollectionUtc;
         DateTime Today => DateTime.ParseExact(data.today, "yyyy-MM-dd", CultureInfo.InvariantCulture);
         HashSet<string> Included => prefs.manual ? new HashSet<string>(prefs.selected) : null;
         RemoteSource[] AllSources() => data.sources ?? new RemoteSource[0];
@@ -140,6 +141,7 @@ namespace TokenBar
         }
         void Save(bool prices = false)
         {
+            if (prices) PublishStatus();
             if (smoke) return;
             try
             {
@@ -150,6 +152,35 @@ namespace TokenBar
             catch (IOException) { error = "无法保存设置"; }
             catch (UnauthorizedAccessException) { error = "无权保存设置"; }
         }
+
+        void PublishStatus()
+        {
+            if (!lastCollectionUtc.HasValue || lastZone != prefs.zone) return;
+            WriteStatus(Path.Combine(Folder, "status.json"),
+                        data.StatusSummary(lastZone, lastCollectionUtc.Value, source, Included, custom));
+        }
+
+        void WriteStatus(string path, object summary)
+        {
+            string temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            try
+            {
+                File.WriteAllText(temp, Json.Serialize(summary));
+                if (File.Exists(path)) File.Replace(temp, path, null);
+                else File.Move(temp, path);
+            }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is InvalidOperationException)
+            {
+                if (String.IsNullOrEmpty(error)) error = "无法保存本地用量摘要";
+            }
+            finally
+            {
+                try { File.Delete(temp); }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
+        }
+
         public Dashboard(bool testing)
         {
             smoke = testing;
@@ -429,6 +460,8 @@ namespace TokenBar
                 if (source != "" && source != "local" && !ActiveSources().Any(s => s.id == source)) source = "";
                 ValidateFilters();
                 error = data.warnings.Length > 0 ? "部分日志异常 · " + String.Join(", ", data.warnings) : "";
+                lastCollectionUtc = DateTime.UtcNow;
+                PublishStatus();
                 UpdateTray();
                 if (IsVisible && page == "main" && !dragging) Render();
                 if (!smoke)

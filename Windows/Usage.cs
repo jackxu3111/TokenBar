@@ -233,6 +233,25 @@ namespace TokenBar
             return new Report(remote, day, 1, day, null, 0, null, "", null).SourceTokens;
         }
 
+        public object StatusSummary(string zone, DateTime updatedUtc, string source, HashSet<string> included,
+                                    Dictionary<string, double[]> custom)
+        {
+            var day = DateTime.ParseExact(today, "yyyy-MM-dd", CultureInfo.InvariantCulture);
+            int daysSinceMonday = ((int)day.DayOfWeek + 6) % 7;
+            string start = day.AddDays(-daysSinceMonday).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+            var week = (Snapshot)MemberwiseClone();
+            week.rows = rows.Where(row => String.CompareOrdinal((string)row[0], start) >= 0 &&
+                                          String.CompareOrdinal((string)row[0], today) <= 0).ToArray();
+            var report = new Report(week, day, 0, null, null, 0, custom, source, included);
+            return new
+            {
+                version = 1, date = today, timezone = zone,
+                today_tokens = report.Today.Tokens, week_tokens = report.Sum.Tokens,
+                today_cost_usd = report.Today.Cost, week_cost_usd = report.Sum.Cost,
+                updated_at = updatedUtc.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture)
+            };
+        }
+
         public static double[] ResolveRate(Snapshot snap, Dictionary<string, double[]> custom, string model, out PriceSource source)
         {
             double[] rate;

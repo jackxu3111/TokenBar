@@ -244,6 +244,7 @@ struct RemoteActionError: LocalizedError, Sendable {
         automaticAgents = keys == nil
         defaults.set(!automaticAgents, forKey: "manualAgentMode")
         validateFilters()
+        publishStatus()
     }
 
     var panelHeight: CGFloat { fullHeight ? 686 : 427 }
@@ -300,15 +301,11 @@ struct RemoteActionError: LocalizedError, Sendable {
 
     var updated: Date?
     var error = ""
-    private func reconcileSource() {
-        if !source.isEmpty && source != "local" && !activeSources.contains(where: { $0.id == source }) {
-            source = ""
-        }
-    }
     var source = "" {
         didSet {
             guard source != oldValue else { return }
             validateFilters()
+            publishStatus()
         }
     }
     private var priorAgentBeforeProject = ""
@@ -374,9 +371,10 @@ struct RemoteActionError: LocalizedError, Sendable {
 
 
     init(fx: Exchange = Exchange(), automatic: Bool = true, defaults: UserDefaults = .standard,
-         script: URL? = Bundle.main.url(forResource: "collect", withExtension: "py")) {
+         script: URL? = Bundle.main.url(forResource: "collect", withExtension: "py"), statusURL: URL? = nil) {
         self.defaults = defaults
         self.script = script
+        self.statusURL = statusURL ?? (automatic ? URL.applicationSupportDirectory.appending(path: "TokenBar/status.json") : nil)
         overrides = (try? JSONDecoder().decode([String: [Double]].self, from: defaults.data(forKey: "rates") ?? Data())) ?? [:]
         persistProjectLabels = defaults.object(forKey: "persistProjectLabels") as? Bool ?? true
         let storedAliases = defaults.data(forKey: "projectAliases") ?? Data()
@@ -413,7 +411,45 @@ struct RemoteActionError: LocalizedError, Sendable {
     func save(_ model: String, _ values: [Double]?) {
         overrides[model] = values
         defaults.set(try? JSONEncoder().encode(overrides),forKey:"rates")
+        publishStatus()
     }
+
+    private let statusURL: URL?
+
+    private struct StatusSummary: Encodable {
+        let version = 1
+        let date, timezone: String
+        let today_tokens, week_tokens: Int
+        let today_cost_usd, week_cost_usd: Double
+        let updated_at: Date
+    }
+
+    private func publishStatus() {
+        guard let statusURL, let updated, zone == requestedZone else { return }
+        // Repricing keeps the original collection day, even after midnight.
+        let calendar = self.calendar
+        let day = dayKey(updated, calendar: calendar)
+        guard snapshot.today == nil || snapshot.today == day else { return }
+        let daysSinceMonday = (calendar.component(.weekday, from: updated) + 5) % 7
+        guard let monday = calendar.date(byAdding: .day, value: -daysSinceMonday, to: updated) else { return }
+        let start = dayKey(monday, calendar: calendar)
+        let week = Report(rows: snapshot.rows.filter { $0.day >= start && $0.day <= day },
+                          prices: snapshot.prices, source: source, included: automaticAgents ? nil : manualAgents,
+                          now: updated, calendar: calendar, modelAliases: snapshot.aliases,
+                          overrides: overrides, canonicalModels: snapshot.canonicalModels)
+        let summary = StatusSummary(date: day, timezone: zone.identifier,
+                                    today_tokens: week.currentDay.tokens, week_tokens: week.sum.tokens,
+                                    today_cost_usd: week.currentDay.cost, week_cost_usd: week.sum.cost,
+                                    updated_at: updated)
+        do {
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .iso8601
+            try encoder.encode(summary).write(to: statusURL, options: .atomic)
+        } catch {
+            if self.error.isEmpty { self.error = "无法保存本地用量摘要" }
+        }
+    }
+
     nonisolated private static func runProcess(
         executable: String,
         arguments: [String],
@@ -731,10 +767,14 @@ struct RemoteActionError: LocalizedError, Sendable {
             if !persist { restoreMemoryLabels(in: &loaded) }
             snapshot = loaded
             zone = target
-            reconcileSource()
-            validateFilters()
             updated = .now
             error = snapshot.warnings.isEmpty ? "" : "部分记录异常 " + snapshot.warnings.joined(separator:", ")
+            if !source.isEmpty && source != "local" && !activeSources.contains(where: { $0.id == source }) {
+                source = "" // didSet validates filters and publishes the new snapshot.
+            } else {
+                validateFilters()
+                publishStatus()
+            }
             if syncRemote {
                 Task { await self.syncRemotes(dueOnly: false) }
             } else if allowAutoRemoteSync && snapshot.sources.contains(where: { $0.enabled && $0.autoSync && $0.kind != "snapshot" }) {

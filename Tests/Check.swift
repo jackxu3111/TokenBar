@@ -340,11 +340,71 @@ import SwiftUI
             view.cacheDisplay(in:view.bounds,to:bitmap)
             try bitmap.representation(using:.png,properties:[:])!.write(to:path.deletingLastPathComponent().appendingPathComponent(file+".png"))
         }
-        print("Project decoding, aggregation, ranking, aliases, pin order, navigation and privacy checks passed. Rendered \(panels.count) panels.")
+        try await checkStatus(probe: probe, fx: fx)
+        print("Project decoding, aggregation, ranking, aliases, pin order, navigation, status and privacy checks passed. Rendered \(panels.count) panels.")
     }
 }
 
 private extension Check {
+    @MainActor static func checkStatus(probe: URL, fx: Exchange) async throws {
+        let path = probe.appendingPathExtension("json")
+        let suite = "TokenBar.Status." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: path)
+        }
+        let store = Store(fx: fx, automatic: false, defaults: defaults, script: probe, statusURL: path)
+        store.setAgents(["codex"])
+        precondition(!FileManager.default.fileExists(atPath: path.path))
+        let json = """
+        {"prices":{"*":[1,1,1,1]},"aliases":{"variant":"base"},"warnings":[],"detected":[],
+         "rows":[["2026-03-01","codex","variant","private",1,9000000,0,0,0],
+                 ["2026-03-02","codex","variant","private",1,1000000,0,0,0],
+                 ["2026-03-08","codex","variant","private",1,1000000,500000,100000,50000],
+                 ["2026-03-08","claude","other","private",1,7,0,0,0],
+                 ["2026-03-08","codex","variant","private",1,100000,0,0,0,"private-remote"],
+                 ["2026-03-09","codex","variant","private",1,9000000,0,0,0]]}
+        """
+        try "print('''\(json)''')".write(to: probe, atomically: true, encoding: .utf8)
+        await store.refresh(allowAutoRemoteSync: false)
+        func read() throws -> [String: Any] {
+            let bytes = try Data(contentsOf: path)
+            precondition(!String(decoding: bytes, as: UTF8.self).contains("private"))
+            let record = try JSONSerialization.jsonObject(with: bytes) as! [String: Any]
+            precondition(Set(record.keys) == ["version", "date", "timezone", "updated_at", "today_tokens",
+                                              "week_tokens", "today_cost_usd", "week_cost_usd"])
+            return record
+        }
+        let initial = try read()
+        precondition(initial["timezone"] as? String == "Asia/Shanghai")
+        store.updated = ISO8601DateFormatter().date(from: "2026-03-08T15:30:00Z")!
+        store.source = "local"
+        store.selected = "2026-03-01"
+        store.agent = "claude"
+        store.save("base", [2, 4, 1, 6])
+        let local = try read()
+        precondition(local["date"] as? String == "2026-03-08" && local["updated_at"] as? String == "2026-03-08T15:30:00Z")
+        precondition(local["today_tokens"] as? Int == 1_650_000 && local["week_tokens"] as? Int == 2_650_000)
+        precondition(abs((local["today_cost_usd"] as! Double) - 4.4) < 1e-9)
+        precondition(abs((local["week_cost_usd"] as! Double) - 6.4) < 1e-9)
+        store.source = ""
+        let all = try read()
+        precondition(all["today_tokens"] as? Int == 1_750_000)
+        store.setAgents([])
+        let empty = try read()
+        precondition(empty["week_tokens"] as? Int == 0 && empty["updated_at"] as? String == "2026-03-08T15:30:00Z")
+        store.updated = ISO8601DateFormatter().date(from: "2026-03-08T16:00:00Z")!
+        store.setAgents(nil)
+        let monday = try read()
+        precondition(monday["week_tokens"] as? Int == 9_000_000 && monday["today_tokens"] as? Int == 9_000_000)
+        let saved = try Data(contentsOf: path)
+        try "raise SystemExit(1)".write(to: probe, atomically: true, encoding: .utf8)
+        await store.refresh(allowAutoRemoteSync: false)
+        let afterFailure = try Data(contentsOf: path)
+        precondition(!store.error.isEmpty && saved == afterFailure)
+    }
+
     static func checkRemoteHealth() throws {
         let json = """
         {"today":"2026-06-02","prices":{},"warnings":[],"aliases":{},"detected":[],
