@@ -1288,23 +1288,31 @@ class ProjectTest(unittest.TestCase):
 
     def test_quota_filters_out_agents_not_used_here(self):
         now = int(c.time.time())
-        cache = self.write('Library/Application Support/orca/orca-usage-readings.json', json.dumps(dict(
+        readings = json.dumps(dict(
             version=1, series={
                 'local|copilot|default|AIC': {'points': [[now-60, 33, None]]},
                 'local|codex|default|weekly': {'points': [[now-1, 41, None]]},
                 'local|minimax|default|weekly': {'points': [[now-1, 22, None]]},
-            })))
+            }))
         self.write('.claude/.credentials.json', json.dumps({'claudeAiOauth': {'accessToken': 't'}}))
         self.write('.codex/sessions/2026/12/29/rollout-test.jsonl', json.dumps(dict(
             type='event_msg', timestamp=c.dt.datetime.fromtimestamp(now - 120, c.dt.timezone.utc).isoformat().replace('+00:00','Z'),
             payload=dict(type='token_count', info=dict(total_token_usage=dict(input_tokens=1, output_tokens=1, cached_input_tokens=0)),
                          rate_limits=dict(primary=dict(used_percent=76.0, window_minutes=300, resets_at=now+3600))))) + '\n')
-        with patch('urllib.request.urlopen', side_effect=OSError):
-            snap = self.run_collect()
-        self.assertEqual([(q['name'], q['window']) for q in snap['quotas']],
-                         [('Codex', '会话'), ('Codex', '每周')])
-        self.assertEqual(snap['quotaGaps'], [])
-        self.assertNotIn('secret-token', json.dumps(snap))
+        for platform, base in (('linux', self.home/'.config'),
+                               ('darwin', self.home/'Library/Application Support'),
+                               ('win32', Path(os.environ['APPDATA']))):
+            with self.subTest(platform=platform), patch.object(sys, 'platform', platform):
+                cache = self.write(base/'orca/orca-usage-readings.json', readings)
+                try:
+                    with patch('urllib.request.urlopen', side_effect=OSError):
+                        snap = self.run_collect()
+                finally:
+                    cache.unlink()
+                self.assertEqual([(q['name'], q['window']) for q in snap['quotas']],
+                                 [('Codex', '会话'), ('Codex', '每周')])
+                self.assertEqual(snap['quotaGaps'], [])
+                self.assertNotIn('secret-token', json.dumps(snap))
 
     def test_quota_cache_ttl_and_failure_backoff(self):
         import agent_catalog
