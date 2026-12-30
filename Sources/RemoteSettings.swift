@@ -55,7 +55,7 @@ struct RemoteSettings: View {
                 }.controlSize(.small)
                 Button("返回设置") { showing = false }.controlSize(.small)
             }
-            Text("支持任意服务器的 SSH 拉取、HTTP(S) 接口或离线 JSON 快照。仅存储匿名哈希与 Token 统计，不上传对话内容或路径。")
+            Text("支持 SSH 拉取、HTTP(S) 接口和离线 JSON 快照。连接配置保存在本机，状态反映最近一次同步结果。")
                 .font(.callout).foregroundStyle(.secondary)
             if !notice.isEmpty {
                 Text(notice)
@@ -279,14 +279,16 @@ private struct RemoteEditor: View {
     @State private var snapshotFile: URL?
     @State private var testing = false
     @State private var saving = false
+    @State private var detailLoaded = false
     @State private var status = ""
     @State private var statusError = false
 
     private var isEditing: Bool { existing != nil }
+    private var needsDetail: Bool { existing?.isOnlineKind == true && !detailLoaded }
 
     private var canSave: Bool {
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedName.isEmpty, !saving else { return false }
+        guard !trimmedName.isEmpty, !saving, !testing, !needsDetail else { return false }
         if kind == "http" { return !url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         if kind == "ssh" { return !target.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         return isEditing || snapshotFile != nil
@@ -297,81 +299,91 @@ private struct RemoteEditor: View {
             HStack {
                 Text(isEditing ? "编辑远程来源" : "添加远程来源").font(.headline)
                 Spacer()
-                Button("取消") { onClose(nil, false) }.controlSize(.small)
+                Button("取消") { onClose(nil, false) }.controlSize(.small).disabled(saving)
             }
-            ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("自定义名称").font(.caption).foregroundStyle(.secondary)
-                        TextField("如：公司 GPU 机 / 阿里云开发机", text: $name)
-                            .textFieldStyle(.roundedBorder)
-                        Text("接入方式").font(.caption).foregroundStyle(.secondary).padding(.top, 4)
-                        Picker("接入方式", selection: $kind) {
-                            Text("SSH 拉取").tag("ssh")
-                            Text("HTTP 接口").tag("http")
-                            Text("快照导入").tag("snapshot")
-                        }.labelsHidden().pickerStyle(.segmented).disabled(isEditing)
-                    }.padding(12).glassInset(radius: 12)
-
-                    if kind == "http" {
-                        httpFields
-                    } else if kind == "ssh" {
-                        sshFields
-                    } else {
-                        snapshotFields
-                    }
-
-                    if !status.isEmpty {
-                        Text(status)
-                            .font(.caption)
-                            .foregroundStyle(statusError ? Color.orange : Color.ink)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-            }
-            HStack(spacing: 8) {
-                if kind != "snapshot" {
-                    Button(testing ? "测试中…" : "测试连接") {
-                        Task { await runTest() }
-                    }.disabled(testing || saving)
+            if needsDetail {
+                if statusError {
+                    Text("读取连接配置失败，请返回列表后重试").foregroundStyle(.orange)
+                } else {
+                    ProgressView("正在读取连接配置…").controlSize(.small)
                 }
                 Spacer()
-                Button("取消") { onClose(nil, false) }.disabled(saving)
-                Button(saving ? "保存中…" : (kind == "snapshot" ? (isEditing ? "保存" : "导入并保存") : "保存并同步")) {
-                    Task { await runSave() }
-                }.buttonStyle(.borderedProminent).disabled(!canSave)
+            } else {
+                form
             }
         }
-        .onAppear {
-            if let existing {
-                name = existing.name
-                kind = existing.kind
-                autoSync = existing.autoSync
-                if existing.kind == "http" {
-                    url = existing.endpoint
-                    allowInsecureHttp = existing.allowInsecureHttp
-                } else if existing.kind == "ssh" {
-                    target = existing.endpoint
-                    port = existing.port > 0 ? String(existing.port) : ""
-                    python = existing.python
-                    identity = existing.identity
+        .task(id: existing?.id) {
+            guard let existing else { kind = initialKind; return }
+            name = existing.name
+            kind = existing.kind
+            autoSync = existing.autoSync
+            guard needsDetail else { return }
+            do {
+                let detail = try await store.fetchRemoteDetail(id: existing.id)
+                guard !Task.isCancelled else { return }
+                guard detail.id == existing.id, detail.kind == existing.kind, !detail.endpoint.isEmpty,
+                      detail.kind != "ssh" || !detail.python.isEmpty else {
+                    statusError = true
+                    return
                 }
-                Task {
-                    if let detail = try? await store.fetchRemoteDetail(id: existing.id) {
-                        if detail.kind == "http" {
-                            url = detail.endpoint
-                            allowInsecureHttp = detail.allowInsecureHttp
-                        } else if detail.kind == "ssh" {
-                            target = detail.endpoint
-                            port = detail.port > 0 ? String(detail.port) : ""
-                            python = detail.python
-                            identity = detail.identity
-                        }
-                    }
+                if detail.kind == "http" {
+                    url = detail.endpoint
+                    allowInsecureHttp = detail.allowInsecureHttp
+                } else {
+                    target = detail.endpoint
+                    port = detail.port > 0 ? String(detail.port) : ""
+                    python = detail.python
+                    identity = detail.identity
                 }
-            } else {
-                kind = initialKind
+                detailLoaded = true
+            } catch {
+                statusError = true
             }
+        }
+    }
+
+    @ViewBuilder private var form: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("自定义名称").font(.caption).foregroundStyle(.secondary)
+                    TextField("如：公司 GPU 机 / 阿里云开发机", text: $name)
+                        .textFieldStyle(.roundedBorder)
+                    Text("接入方式").font(.caption).foregroundStyle(.secondary).padding(.top, 4)
+                    Picker("接入方式", selection: $kind) {
+                        Text("SSH 拉取").tag("ssh")
+                        Text("HTTP 接口").tag("http")
+                        Text("快照导入").tag("snapshot")
+                    }.labelsHidden().pickerStyle(.segmented).disabled(isEditing)
+                }.padding(12).glassInset(radius: 12)
+
+                if kind == "http" {
+                    httpFields
+                } else if kind == "ssh" {
+                    sshFields
+                } else {
+                    snapshotFields
+                }
+
+                if !status.isEmpty {
+                    Text(status)
+                        .font(.caption)
+                        .foregroundStyle(statusError ? Color.orange : Color.ink)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+        HStack(spacing: 8) {
+            if kind != "snapshot" {
+                Button(testing ? "测试中…" : "测试连接") {
+                    Task { await runTest() }
+                }.disabled(testing || saving)
+            }
+            Spacer()
+            Button("取消") { onClose(nil, false) }.disabled(saving)
+            Button(saving ? "保存中…" : (kind == "snapshot" ? (isEditing ? "保存" : "导入并保存") : "保存并同步")) {
+                Task { await runSave() }
+            }.buttonStyle(.borderedProminent).disabled(!canSave)
         }
     }
 

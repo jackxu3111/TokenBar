@@ -653,7 +653,7 @@ PARTIAL_SYNC_PREFIX = '部分远端日志异常：'
 
 def _sync_status(last_sync, last_error):
     if last_error:
-        return 'partial' if last_error.startswith(PARTIAL_SYNC_PREFIX) else 'failed'
+        return 'partial' if isinstance(last_error, str) and last_error.startswith(PARTIAL_SYNC_PREFIX) else 'failed'
     return 'success' if last_sync else 'never'
 
 
@@ -662,6 +662,42 @@ def _sync_time(timestamp, zone):
     if not timestamp or not 0 < timestamp <= MAX_EVENT_TIME:
         return ''
     return dt.datetime.fromtimestamp(timestamp, zone).strftime('%m-%d %H:%M')
+
+
+def _display_sync_error(error):
+    # Older databases can contain literal stderr or values from an invalid payload.
+    if not error:
+        return ''
+    if not isinstance(error, str):
+        return '同步失败'
+    if error.startswith(PARTIAL_SYNC_PREFIX):
+        return '部分远端日志异常'
+    if error in ('HTTP 连接超时', 'HTTP 连接被拒绝', '无法解析远程域名', '无法连接到远程接口',
+                 'TLS/SSL 证书校验失败', 'SSH 连接超时', 'SSH 拉取超时', '无法解析 SSH 主机名',
+                 '远程未找到指定的 Python 命令', '接口路径不存在（HTTP 404）'):
+        return error
+    for category in ('SSH 认证失败', 'SSH 主机指纹校验失败', 'SSH 连接被拒绝', 'SSH 执行失败',
+                     '鉴权失败', '远程服务异常', 'HTTP 请求失败', '远程接口返回重定向',
+                     '未在系统凭据库中找到已保存的 Bearer 令牌', '不支持的快照协议版本', '无效的智能体标识'):
+        if error.startswith(category):
+            return category
+    return '同步失败，请测试连接'
+
+
+def display_http_origin(url):
+    try:
+        parsed = urllib.parse.urlparse(str(url or ''))
+        if parsed.scheme not in ('http', 'https') or not parsed.hostname:
+            return ''
+        host = parsed.hostname.lower()
+        if '\\' in host or any(c.isspace() for c in host):
+            return ''
+        if ':' in host:
+            host = f'[{host}]'
+        port = f':{parsed.port}' if parsed.port is not None else ''
+        return f'{parsed.scheme}://{host}{port}'
+    except ValueError:
+        return ''
 
 
 def list_remote_sources(db, zone=None):
@@ -681,19 +717,12 @@ def list_remote_sources(db, zone=None):
                 cfg = {}
         except ValueError:
             cfg = {}
-        endpoint = cfg.get('url', '') if kind == 'http' else cfg.get('target', '') if kind == 'ssh' else ''
-        if kind == 'http' and endpoint:
-            try:
-                parsed = urllib.parse.urlparse(str(endpoint))
-                if parsed.scheme in ('http', 'https') and parsed.hostname:
-                    host = parsed.hostname.lower()
-                    host_fmt = f'[{host}]' if ':' in host else host
-                    port_part = f':{parsed.port}' if parsed.port is not None else ''
-                    endpoint = f'{parsed.scheme}://{host_fmt}{port_part}{parsed.path}'
-                else:
-                    endpoint = ''
-            except ValueError:
-                endpoint = ''
+        endpoint = display_http_origin(cfg.get('url')) if kind == 'http' else ''
+        if kind == 'ssh':
+            host = str(cfg.get('target') or '').rsplit('@', 1)[-1]
+            if re.fullmatch(r'[A-Za-z0-9._:\[\]-]+', host):
+                endpoint = host
+        sync_status = _sync_status(last_sync, last_error)
         port = cfg.get('port', 22)
         if port in (None, ''):
             port = 0
@@ -709,14 +738,14 @@ def list_remote_sources(db, zone=None):
             'last_attempt': int(last_attempt or 0),
             'last_sync_time': _sync_time(last_sync, zone),
             'last_attempt_time': _sync_time(last_attempt, zone),
-            'sync_status': _sync_status(last_sync, last_error),
-            'last_error': last_error or '',
+            'sync_status': sync_status,
+            'last_error': _display_sync_error(last_error),
             'records': int(records or 0),
             'endpoint': str(endpoint or ''),
             'has_token': bool(cfg.get('has_token') or cfg.get('token')),
             'allow_insecure_http': bool(cfg.get('allow_insecure_http')),
             'port': port,
-            'python': str(cfg.get('python') or 'python3'),
+            'python': '',
             'identity': '',
         })
     return result

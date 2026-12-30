@@ -7,7 +7,7 @@ TokenBar 通过统一的 **远程来源（Remote Sources）** 接口接入任意
 ## 隐私与离线说明
 
 - 远端同步只输出匿名事件哈希、会话哈希、时间戳、智能体标识、模型名与 4 项 Token 计数（普通输入、输出、缓存读取、缓存写入），**不会**上传对话正文、提示词、回复、本地文件路径、用户名或主机名。
-- 本机连接配置（SSH 目标、私钥路径、HTTP 接口地址）保存在本地 `usage.sqlite` 以便同步；通用快照仅包含脱敏后的展示摘要（隐去 URL query 与私钥路径），编辑详情按需读取。
+- 本机连接配置保存在本地 `usage.sqlite` 以便同步。通用快照仅展示 HTTP 协议、主机与端口或 SSH 主机，以及归类后的同步错误。完整地址、远程 Python 命令和私钥路径在编辑时按需读取，读取成功后才能测试或保存。
 - HTTP Bearer 令牌**不以明文存入 `usage.sqlite`**：macOS 存入系统钥匙串（Keychain），Windows 使用 DPAPI 加密后写入独立文件 `remote_secrets.json`（Linux 使用 `0600` 权限的 `remote_secrets.json`），并与来源 origin 强绑定。
 - 同步后的记录缓存在本机 `usage.sqlite` 中。服务器关机或断网时仍可查看历史，切换统计时区也能离线重新换日。
 - 远程来源默认以 `remote_agent.py` 导出（纯 Python 3.9+ 标准库，零第三方依赖），同步支持 Claude Code、Codex、OpenCode、Antigravity、Gemini CLI、GitHub Copilot、CodeBuddy、WorkBuddy 与 Grok Build。

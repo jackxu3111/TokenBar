@@ -814,6 +814,30 @@ class UsageTest(unittest.TestCase):
                 finally:
                     rdb.close()
 
+    def test_remote_display_excludes_private_configuration_and_diagnostics(self):
+        import remote
+        with closing(sqlite3.connect(':memory:')) as db:
+            c.ensure_remote_schema(db)
+            url = 'https://example.test:8443/private-route?auth=private-query'
+            config = dict(target='private-user@box', python='/private-bin/python3', identity='/private-key')
+            db.executemany("insert into remote_sources(id,name,kind,config,last_error) values(?,?,?,?,?)", [
+                ('a', 'A', 'http', json.dumps(dict(url=url)), 'old stderr /private-log'),
+                ('b', 'B', 'ssh', json.dumps(config), c.PARTIAL_SYNC_PREFIX + 'private-diagnostic'),
+            ])
+            listed = c.list_remote_sources(db)
+            self.assertNotIn('private-', json.dumps(listed))
+            self.assertEqual([x['endpoint'] for x in listed], ['https://example.test:8443', 'box'])
+            self.assertEqual([x['sync_status'] for x in listed], ['failed', 'partial'])
+            self.assertEqual(remote.get_source_detail(db, 'a')['endpoint'], url)
+            ssh = remote.get_source_detail(db, 'b')
+            self.assertEqual((ssh['endpoint'], ssh['python'], ssh['identity']),
+                             (config['target'], config['python'], config['identity']))
+        for payload in [dict(schema='/private-version', events={}),
+                        dict(events={'key': [1700000000, 's', 'm', 1, 2, 3, 4, '/private-agent']})]:
+            with self.assertRaises(remote.RemoteError) as error:
+                remote.parse_events(payload)
+            self.assertNotIn('private-', str(error.exception))
+
     def test_remote_health_snapshot(self):
         import remote
         with tempfile.TemporaryDirectory() as tmp, closing(remote.open_db(Path(tmp) / 'health.sqlite')) as db:

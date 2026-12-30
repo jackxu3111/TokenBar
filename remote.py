@@ -380,23 +380,7 @@ def enforce_http_transport_policy(url, has_token, allow_insecure_http):
 
 
 def sanitize_http_url_display(raw_url):
-    text = str(raw_url or '').strip()
-    if not text:
-        return ''
-    try:
-        parsed = urlparse(text)
-    except ValueError:
-        return ''
-    if parsed.scheme not in ('http', 'https') or not parsed.hostname:
-        return ''
-    try:
-        port = parsed.port
-    except ValueError:
-        return ''
-    host = parsed.hostname.lower()
-    host_fmt = f'[{host}]' if ':' in host else host
-    port_part = f':{port}' if port is not None else ''
-    return f'{parsed.scheme}://{host_fmt}{port_part}{parsed.path}'
+    return collect.display_http_origin(raw_url)
 
 
 def _migrate_legacy_tokens(db):
@@ -460,7 +444,7 @@ def validate_name(value):
 def validate_kind(value):
     kind = str(value or '').strip().lower()
     if kind not in VALID_KINDS:
-        raise RemoteError('不支持的接入类型：' + kind)
+        raise RemoteError('不支持的接入类型')
     return kind
 
 
@@ -601,7 +585,7 @@ def parse_events(data):
         raise RemoteError('返回数据必须是 JSON 对象')
     schema = data.get('schema')
     if schema is not None and schema != SUPPORTED_SCHEMA:
-        raise RemoteError('不支持的快照协议版本：' + str(schema)[:40])
+        raise RemoteError('不支持的快照协议版本')
     events = data.get('events')
     if events is None:
         raise RemoteError('JSON 缺少 events 字段')
@@ -614,7 +598,7 @@ def parse_events(data):
     def put(key, t, sid, model, i, o, r, w, app):
         app_slug = str(app or '').strip().lower()
         if not APP_RE.fullmatch(app_slug):
-            raise RemoteError('无效的智能体标识：' + str(app))
+            raise RemoteError('无效的智能体标识')
         model_raw = str(model or 'unknown').strip()
         if not MODEL_RE.fullmatch(model_raw):
             raise RemoteError('无效的模型名称')
@@ -1022,6 +1006,7 @@ def get_source_detail(db, source_id):
         meta['endpoint'] = str(cfg.get('url') or '')
     elif current['kind'] == 'ssh':
         meta['endpoint'] = str(cfg.get('target') or '')
+        meta['python'] = str(cfg.get('python') or 'python3')
         meta['identity'] = str(cfg.get('identity') or '')
     return meta
 

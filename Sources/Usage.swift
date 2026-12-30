@@ -193,7 +193,8 @@ struct RemoteSource: Decodable, Sendable, Identifiable, Hashable {
         identity = try c.decode(String.self, forKey: .identity)
     }
 
-    var isOnlineSource: Bool { enabled && (kind == "ssh" || kind == "http") }
+    var isOnlineKind: Bool { kind == "ssh" || kind == "http" }
+    var isOnlineSource: Bool { enabled && isOnlineKind }
 
     var hasUsageData: Bool { lastSync > 0 || records > 0 }
 

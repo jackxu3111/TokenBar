@@ -18,6 +18,7 @@ namespace TokenBar
         string editSourceId = null, editName = "", editKind = "ssh", editUrl = "", editToken = "";
         string editTarget = "", editPort = "", editPython = "python3", editIdentity = "", editSnapshotPath = "", editStatus = "";
         int editSession = 0;
+        bool needsDetail;
 
         static string FormatSyncTime(long unix, string reportTime)
         {
@@ -67,15 +68,16 @@ namespace TokenBar
             editSourceId = item != null ? item.id : null;
             editName = item != null ? item.name : "";
             editKind = item != null ? item.kind : defaultKind;
-            editUrl = item != null && item.kind == "http" ? (item.endpoint ?? "") : "";
+            needsDetail = item != null && item.kind != "snapshot";
+            editUrl = "";
             editToken = "";
             editHasToken = item != null && item.has_token;
             editAllowInsecureHttp = item != null && item.allow_insecure_http;
             editClearToken = false;
-            editTarget = item != null && item.kind == "ssh" ? (item.endpoint ?? "") : "";
+            editTarget = "";
             editPort = item != null && item.port > 0 ? item.port.ToString() : "";
-            editPython = item != null && !String.IsNullOrEmpty(item.python) ? item.python : "python3";
-            editIdentity = item != null ? (item.identity ?? "") : "";
+            editPython = "python3";
+            editIdentity = "";
             editAutoSync = item == null || item.auto_sync;
             editSnapshotPath = "";
             editStatus = "";
@@ -83,7 +85,7 @@ namespace TokenBar
             confirmDeleteId = null;
             page = "remote-edit";
             Render();
-            if (item != null && item.kind != "snapshot")
+            if (needsDetail)
             {
                 _ = LoadRemoteEditDetailAsync(item.id, token);
             }
@@ -95,28 +97,31 @@ namespace TokenBar
             {
                 var res = await RemoteClient.RunAsync(new[] { "get", sourceId });
                 if (token != editSession || page != "remote-edit" || editSourceId != sourceId) return;
-                if (!res.ContainsKey("ok") || !Convert.ToBoolean(res["ok"]) || !res.ContainsKey("source")) return;
-                var detail = res["source"] as Dictionary<string, object>;
-                if (detail == null) return;
+                if (!res.ContainsKey("ok") || !Convert.ToBoolean(res["ok"])) throw new InvalidDataException();
+                var detail = Json.ConvertToType<RemoteSource>(res["source"]);
+                if (detail == null || detail.id != sourceId || detail.kind != editKind ||
+                    String.IsNullOrWhiteSpace(detail.endpoint)) throw new InvalidDataException();
                 if (editKind == "http")
                 {
-                    if (detail.ContainsKey("endpoint")) editUrl = Convert.ToString(detail["endpoint"]) ?? "";
-                    if (detail.ContainsKey("allow_insecure_http")) editAllowInsecureHttp = Convert.ToBoolean(detail["allow_insecure_http"]);
+                    editUrl = detail.endpoint;
+                    editAllowInsecureHttp = detail.allow_insecure_http;
                 }
                 else if (editKind == "ssh")
                 {
-                    if (detail.ContainsKey("endpoint")) editTarget = Convert.ToString(detail["endpoint"]) ?? "";
-                    if (detail.ContainsKey("identity")) editIdentity = Convert.ToString(detail["identity"]) ?? "";
-                    if (detail.ContainsKey("port"))
-                    {
-                        int p;
-                        editPort = Int32.TryParse(Convert.ToString(detail["port"]), out p) && p > 0 ? p.ToString() : "";
-                    }
-                    if (detail.ContainsKey("python")) editPython = Convert.ToString(detail["python"]) ?? "python3";
+                    if (detail.identity == null || String.IsNullOrWhiteSpace(detail.python)) throw new InvalidDataException();
+                    editTarget = detail.endpoint;
+                    editIdentity = detail.identity;
+                    editPort = detail.port > 0 ? detail.port.ToString() : "";
+                    editPython = detail.python;
                 }
-                Render();
+                needsDetail = false;
             }
-            catch (Exception) { }
+            catch (Exception)
+            {
+                if (token != editSession || page != "remote-edit" || editSourceId != sourceId) return;
+                editStatusError = true;
+            }
+            Render();
         }
 
         string PickSnapshotFile()
@@ -327,6 +332,12 @@ namespace TokenBar
             var p = canvas;
             bool isEditing = !String.IsNullOrEmpty(editSourceId);
             TextAt(p, isEditing ? "编辑远程来源" : "添加远程来源", 20, 56, 300, 14, Ink, true);
+            if (needsDetail)
+            {
+                TextAt(p, editStatusError ? "读取连接配置失败，请返回列表后重试" : "正在读取连接配置…",
+                       20, 98, 510, 13, editStatusError ? Brushes.DarkOrange : Muted);
+                return;
+            }
             Box(p, 18, 82, 528, 108, Soft, 13);
             TextAt(p, "自定义名称", 32, 92, 200, 11, Muted);
             var nameBox = Put(p, new TextBox { Text = editName, VerticalContentAlignment = VerticalAlignment.Center, Padding = new Thickness(6, 0, 0, 0) }, 32, 110, 500, 26);
