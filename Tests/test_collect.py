@@ -1424,7 +1424,7 @@ class ProjectTest(unittest.TestCase):
         snap = self.run_collect()
         self.assertEqual(sum(row[7] for row in snap['rows']), 79)
         trusted = {snap['projects'][row[11]]['name']: row[12:] for row in snap['rows'] if len(row) == 14}
-        self.assertEqual(trusted, {'one': [11, 12], 'two': [21, 7]})
+        self.assertEqual(trusted, {'one': [11, 0], 'two': [21, 7]})
         self.assertEqual(len(next(row for row in snap['rows'] if row[7] == 17)), 12)
         with closing(sqlite3.connect(self.ledger)) as db, db:
             db.execute("insert into remote_sources(id,name,kind) values('srv','Demo','snapshot')")
@@ -1435,7 +1435,7 @@ class ProjectTest(unittest.TestCase):
         with patch.object(c, 'load_projects', side_effect=ImportError), redirect_stdout(StringIO()) as out:
             c.main(c.ZoneInfo('UTC'))
         unassigned = json.loads(out.getvalue())['rows']
-        self.assertEqual([row[12:] for row in unassigned if len(row) == 14], [[32, 19]])
+        self.assertEqual([row[12:] for row in unassigned if len(row) == 14], [[32, 7]])
 
     def test_cc_message_and_tail_same_day(self):
         self.seed_cc()
@@ -1659,12 +1659,18 @@ class CodexAndScanStateTest(unittest.TestCase):
     def test_cache_evidence_requires_known_native_fields(self):
         usage = dict(input_tokens=8, output_tokens=1, cache_read_input_tokens=20, cache_creation_input_tokens=5)
         check = c._AGENT.verified_cache_counts
-        self.assertEqual(check('claude', 'claude-sonnet-4-6', usage), (20, 5))
+        self.assertEqual(check('claude', 'claude-sonnet-4-6', usage), (20, 0))
+        short = dict(usage, cache_creation=dict(ephemeral_5m_input_tokens=5))
+        self.assertEqual(check('claude', 'claude-sonnet-4-6', short), (20, 5))
+        self.assertEqual(check('claude', 'claude-sonnet-4-6', dict(short, cache_read_input_tokens=True)), (0, 5))
+        self.assertEqual(check('claude', 'claude-sonnet-4-6', dict(short, cached_input_tokens=20)), (0, 0))
+        self.assertEqual(check('claude', 'claude-', short), (0, 0))
+        self.assertEqual(check('codex', 'gpt-5.4', dict(usage, cached_input_tokens=4)), (0, 0))
         self.assertEqual(check('claude', 'other', usage), (0, 0))
         self.assertEqual(check('codebuddy', 'claude-sonnet-4-6', usage), (0, 0))
         self.assertEqual(check('claude', 'claude-sonnet-4-6', dict(usage, cache_creation={})), (20, 0))
         self.assertEqual(check('claude', 'claude-sonnet-4-6', dict(usage, input_tokens=True)), (0, 0))
-        self.assertEqual(check('codex', 'gpt-5.4', dict(usage, cached_input_tokens=8.5)), (0, 0))
+        self.assertEqual(check('codex', 'gpt-5.4', dict(input_tokens=10, output_tokens=1, cached_input_tokens=8.5)), (0, 0))
         self.write_lines('.codex/sessions/legacy.jsonl', [
             dict(type='turn_context', timestamp=100, payload=dict(turn_id='t', model='gpt-5.4')),
             dict(type='event_msg', timestamp=110, payload=dict(type='token_count', info=dict(
@@ -1672,6 +1678,26 @@ class CodexAndScanStateTest(unittest.TestCase):
         ])
         legacy = self.run_collect()['rows'][0]
         self.assertEqual((len(legacy), legacy[7]), (12, 10))
+
+    def test_preview_cache_upgrade_preserves_ledger_without_unverified_amounts(self):
+        record = dict(type='assistant', timestamp=110, sessionId='s', message=dict(
+            id='m', model='claude-sonnet-4-6', usage=dict(input_tokens=8, output_tokens=1,
+                cache_read_input_tokens=20, cache_creation_input_tokens=5)))
+        path = self.write_lines('.claude/projects/demo/session.jsonl', [record])
+        before = self.run_collect()['rows'][0]
+        with closing(sqlite3.connect(self.ledger)) as db, db:
+            db.execute("delete from meta where key='cache_evidence_v2'")
+            db.execute("update scan_state set parser_version=4 where app='claude'")
+            db.execute('update tail_cache_evidence set verified_write=5')
+        after = self.run_collect()['rows'][0]
+        self.assertEqual(after[:12], before[:12])
+        self.assertEqual(after[12:], [20, 0])
+        path.unlink()
+        self.assertEqual(self.run_collect()['rows'], [after])
+        with closing(sqlite3.connect(self.ledger)) as db, db:
+            db.execute("delete from meta where key='cache_evidence_v2'")
+            db.execute('update tail_cache_evidence set verified_write=5')
+        self.assertEqual(self.run_collect()['rows'], [before[:12]])
 
     def test_codex_recursive_discovery_and_legacy_token_count(self):
         rel = '.codex/multica-sessions/a/b/c/2026/08/14/rollout-2026-08-14-11111111-1111-1111-1111-111111111111.jsonl'

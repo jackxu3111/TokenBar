@@ -111,8 +111,8 @@ if sys.platform == 'win32' and not OC.exists():
     OC = Path(os.environ.get('APPDATA', HOME / 'AppData/Roaming')) / 'opencode/opencode.db'
 warnings = set()
 PARSER_VERSIONS = {
-    'codex': 3,
-    'claude': 4,
+    'codex': 4,
+    'claude': 5,
     'codebuddy': 2,
     'workbuddy': 2,
     'copilot': 2,
@@ -990,6 +990,13 @@ def snapshot(db, zone, labels):
         );""")
     ensure_remote_schema(db)
     migrate_legacy_gcp(db, warnings_set=run_warnings)
+    # Preview builds accepted ambiguous writes. Rebuild only derived evidence from
+    # readable logs, retaining all usage and the original ledger keys.
+    if not db.execute("select 1 from meta where key='cache_evidence_v2'").fetchone():
+        with db:
+            db.execute('begin immediate')
+            if db.execute("insert or ignore into meta values('cache_evidence_v2','1')").rowcount:
+                db.execute('delete from tail_cache_evidence')
     synth_row = db.execute("select value from meta where key='claude_synthetic_cleaned'").fetchone()
     if not (synth_row and synth_row[0] == '1'):
         with db:

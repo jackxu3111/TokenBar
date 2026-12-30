@@ -101,27 +101,29 @@ def verified_cache_counts(app, model, usage):
     inp, out = usage.get('input_tokens'), usage.get('output_tokens')
     if type(inp) is not int or type(out) is not int or min(inp, out) < 0:
         return 0, 0
-    if app == 'codex' and re.match(r'^(gpt-|o[1-9](?:-|$))', model):
+    if app == 'codex' and re.match(r'^(gpt-[a-z0-9]|o[1-9](?:-|$))', model):
+        if 'cache_read_input_tokens' in usage or 'cache_creation_input_tokens' in usage:
+            return 0, 0
         read = usage.get('cached_input_tokens')
         write = usage.get('cache_write_input_tokens', 0)
         if type(read) is int and 0 < read <= inp and type(write) is int and write == 0:
             return read, 0
-    if app == 'claude' and model.startswith('claude-'):
+    if app == 'claude' and re.match(r'^claude-[a-z0-9]', model):
+        if 'cached_input_tokens' in usage or 'cache_write_input_tokens' in usage:
+            return 0, 0
         read = usage.get('cache_read_input_tokens', 0)
         write = usage.get('cache_creation_input_tokens', 0)
-        if type(read) is not int or type(write) is not int or min(read, write) < 0:
-            return 0, 0
-        # The four-column price table has a single standard write price.
-        if 'cache_creation' in usage:
-            tiers = usage['cache_creation']
-            if not isinstance(tiers, dict):
-                return read, 0
-            short = tiers.get('ephemeral_5m_input_tokens', 0)
-            long = tiers.get('ephemeral_1h_input_tokens', 0)
-            if type(short) is not int or type(long) is not int or min(short, long) < 0 or short + long != write:
-                return read, 0
-            write = short
-        return read, write
+        if type(read) is not int or read < 0:
+            read = 0
+        # A combined write count alone cannot distinguish 5-minute from 1-hour writes.
+        tiers = usage.get('cache_creation')
+        if type(write) is not int or write <= 0 or not isinstance(tiers, dict):
+            return read, 0
+        short = tiers.get('ephemeral_5m_input_tokens', 0)
+        long = tiers.get('ephemeral_1h_input_tokens', 0)
+        if type(short) is not int or type(long) is not int or min(short, long) < 0 or short + long != write:
+            return read, 0
+        return read, short
     return 0, 0
 
 
