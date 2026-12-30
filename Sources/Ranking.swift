@@ -68,10 +68,11 @@ private struct RankingRow: View {
             let parts = key.components(separatedBy: "\t")
             if parts.count >= 3 {
                 let origin = parts[0], app = parts[1], session = parts[2]
-                return "\(store.sourceName(origin)) · \(names[app] ?? app) · \(session.isEmpty ? "历史汇总" : session)"
+                return "\(store.sourceName(origin)) · \(names[app] ?? app) · \(session.isEmpty ? "会话未知" : session)"
             }
             let app = parts[0], session = parts.count > 1 ? parts[1] : ""
-            return (names[app] ?? app) + " · " + (session.isEmpty ? "历史汇总" : session)
+            let missingLabel = (!store.source.isEmpty && store.source != "local") ? "会话未知" : "历史汇总"
+            return (names[app] ?? app) + " · " + (session.isEmpty ? missingLabel : session)
         case 3: return projectName ?? projectDisplayName(key, projects: store.snapshot.projects, aliases: store.projectAliases)
         default: return key
         }

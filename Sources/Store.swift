@@ -9,6 +9,7 @@ struct RemoteSaveRequest: Encodable, Sendable {
     var token: String?
     var keep_token: Bool?
     var clear_token: Bool?
+    var allow_insecure_http: Bool?
     var target: String?
     var port: Int?
     var python: String?
@@ -31,11 +32,41 @@ struct RemoteTestResult: Decodable, Sendable {
 
 struct RemoteSyncResult: Decodable, Sendable {
     let ok: Bool
+    let attempted: Int?
     let synced: [String]?
+    let skipped: Int?
     let updated: Bool?
     let errors: [String:String]?
     let sources: [RemoteSource]?
     let error: String?
+}
+
+struct SyncFeedback: Sendable {
+    let ok: Bool
+    let message: String
+    let isError: Bool
+}
+
+private final class ProcessResultBox: @unchecked Sendable {
+    let lock = NSLock()
+    var output = Data()
+    var overflow = false
+    var finished = false
+}
+
+private final class ProcessHolder: @unchecked Sendable {
+    let process: Process
+    init(_ process: Process) { self.process = process }
+    func stop() {
+        guard process.isRunning else { return }
+        process.terminate()
+        let pid = process.processIdentifier
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.25) { [process] in
+            if process.isRunning && pid > 0 {
+                kill(pid, SIGKILL)
+            }
+        }
+    }
 }
 
 struct RemoteImportResult: Decodable, Sendable {
@@ -56,6 +87,8 @@ struct RemoteActionError: LocalizedError, Sendable {
     var snapshot = Snapshot(rows:[], prices:[:], warnings:[], aliases:[:], detected:[])
     var overrides: [String: [Double]]
     var busy = false
+    @ObservationIgnored private var pendingRefresh = false
+    @ObservationIgnored private var pendingSyncRemote = false
     var expanded = false { didSet { if expanded != oldValue { resize?() } } }
     var pricing = false { didSet { if pricing != oldValue { resize?() } } }
     var settings = false {
@@ -308,7 +341,7 @@ struct RemoteActionError: LocalizedError, Sendable {
         Report(rows: snapshot.rows, prices: snapshot.prices, days: days, selected: selected, agent: agent,
                group: group, source: source, sourceNames: sourceNames, included: automaticAgents ? nil : manualAgents,
                calendar: calendar, projectScope: projectScope, sortByCost: sortByCost, projects: snapshot.projects,
-               pinnedProjects: pinnedProjects, aliases: projectAliases,
+               pinnedProjects: pinnedProjects, modelAliases: snapshot.aliases, projectAliases: projectAliases,
                overrides: overrides, canonicalModels: snapshot.canonicalModels)
     }
     var today: Int { report.today }
@@ -381,18 +414,145 @@ struct RemoteActionError: LocalizedError, Sendable {
         overrides[model] = values
         defaults.set(try? JSONEncoder().encode(overrides),forKey:"rates")
     }
+    nonisolated private static func runProcess(
+        executable: String,
+        arguments: [String],
+        stdin: Data? = nil,
+        timeout: Duration,
+        maxOutputBytes: Int
+    ) async throws -> (data: Data, status: Int32) {
+        let p = Process()
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        let inPipe = Pipe()
+        p.executableURL = URL(fileURLWithPath: executable)
+        p.arguments = arguments
+        p.standardOutput = outPipe
+        p.standardError = errPipe
+        p.standardInput = inPipe
+        let holder = ProcessHolder(p)
+        let box = ProcessResultBox()
+        let timedOut = ProcessResultBox()
+
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let ioGroup = DispatchGroup()
+                let doneOnce = ProcessResultBox()
+
+                @Sendable func finish(_ result: Result<(data: Data, status: Int32), Error>) {
+                    doneOnce.lock.lock()
+                    let first = !doneOnce.finished
+                    doneOnce.finished = true
+                    doneOnce.lock.unlock()
+                    if first { continuation.resume(with: result) }
+                }
+
+                let timeoutSeconds = max(0.05, Double(timeout.components.seconds) + Double(timeout.components.attoseconds) / 1e18)
+                let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+                timer.schedule(deadline: .now() + timeoutSeconds)
+                timer.setEventHandler {
+                    timedOut.lock.lock()
+                    timedOut.finished = true
+                    timedOut.lock.unlock()
+                    holder.stop()
+                }
+
+                p.terminationHandler = { proc in
+                    timer.cancel()
+                    ioGroup.wait()
+                    box.lock.lock()
+                    let data = box.output
+                    let didOverflow = box.overflow
+                    box.lock.unlock()
+                    timedOut.lock.lock()
+                    let didTimeout = timedOut.finished
+                    timedOut.lock.unlock()
+                    try? outPipe.fileHandleForReading.close()
+                    try? errPipe.fileHandleForReading.close()
+                    if didTimeout {
+                        finish(.failure(RemoteActionError(message: "操作超时")))
+                    } else if didOverflow {
+                        finish(.failure(RemoteActionError(message: "输出超过上限")))
+                    } else {
+                        finish(.success((data: data, status: proc.terminationStatus)))
+                    }
+                }
+
+                do {
+                    try p.run()
+                } catch {
+                    timer.cancel()
+                    try? inPipe.fileHandleForWriting.close()
+                    try? outPipe.fileHandleForReading.close()
+                    try? errPipe.fileHandleForReading.close()
+                    finish(.failure(error))
+                    return
+                }
+
+                timer.resume()
+
+                ioGroup.enter()
+                DispatchQueue.global(qos: .utility).async {
+                    defer { ioGroup.leave() }
+                    if let stdin {
+                        try? inPipe.fileHandleForWriting.write(contentsOf: stdin)
+                    }
+                    try? inPipe.fileHandleForWriting.close()
+                }
+
+                ioGroup.enter()
+                DispatchQueue.global(qos: .utility).async {
+                    defer { ioGroup.leave() }
+                    let handle = outPipe.fileHandleForReading
+                    while true {
+                        let chunk = handle.availableData
+                        if chunk.isEmpty { break }
+                        box.lock.lock()
+                        if box.output.count + chunk.count > maxOutputBytes {
+                            box.overflow = true
+                            box.lock.unlock()
+                            holder.stop()
+                            break
+                        }
+                        box.output.append(chunk)
+                        box.lock.unlock()
+                    }
+                }
+
+                ioGroup.enter()
+                DispatchQueue.global(qos: .utility).async {
+                    defer { ioGroup.leave() }
+                    let handle = errPipe.fileHandleForReading
+                    var drained = 0
+                    while true {
+                        let chunk = handle.availableData
+                        if chunk.isEmpty { break }
+                        drained += chunk.count
+                        if drained > 65536 {
+                            // Keep draining without buffering to avoid blocking child stderr.
+                            continue
+                        }
+                    }
+                }
+            }
+        } onCancel: {
+            timedOut.lock.lock()
+            timedOut.finished = true
+            timedOut.lock.unlock()
+            holder.stop()
+        }
+    }
+
     static func collect(at script: URL, zone target: TimeZone, persistProjectLabels: Bool = true) async throws -> Snapshot {
-        try await Task.detached(priority:.utility) {
-                let p = Process(), pipe = Pipe()
-                p.executableURL = URL(fileURLWithPath:"/usr/bin/python3")
-                p.arguments = ["-IB",script.path,target.identifier] + (persistProjectLabels ? [] : ["--no-project-labels"])
-                p.standardOutput = pipe
-                try p.run()
-                let data = pipe.fileHandleForReading.readDataToEndOfFile()
-                p.waitUntilExit()
-                guard p.terminationStatus == 0 else { throw CocoaError(.fileReadUnknown) }
-                return try JSONDecoder().decode(Snapshot.self,from:data)
-            }.value
+        let args = ["-IB", script.path, target.identifier] + (persistProjectLabels ? [] : ["--no-project-labels"])
+        let res = try await runProcess(
+            executable: "/usr/bin/python3",
+            arguments: args,
+            timeout: .seconds(180),
+            maxOutputBytes: 128 * 1024 * 1024
+        )
+        guard res.status == 0 else { throw CocoaError(.fileReadUnknown) }
+        return try JSONDecoder().decode(Snapshot.self, from: res.data)
     }
 
     private func restoreMemoryLabels(in loaded: inout Snapshot) {
@@ -409,27 +569,18 @@ struct RemoteActionError: LocalizedError, Sendable {
         }
     }
 
-    static func runRemote(at script: URL, args: [String], stdin: Data? = nil) async throws -> Data {
-        try await Task.detached(priority: .utility) {
-            let p = Process()
-            let outPipe = Pipe()
-            let inPipe = Pipe()
-            p.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
-            p.arguments = ["-IB", script.path] + args
-            p.standardOutput = outPipe
-            p.standardInput = inPipe
-            try p.run()
-            if let stdin {
-                inPipe.fileHandleForWriting.write(stdin)
-            }
-            try? inPipe.fileHandleForWriting.close()
-            let data = outPipe.fileHandleForReading.readDataToEndOfFile()
-            p.waitUntilExit()
-            if data.isEmpty && p.terminationStatus != 0 {
-                throw RemoteActionError(message: "远程来源操作失败，请检查 Python 环境")
-            }
-            return data
-        }.value
+    static func runRemote(at script: URL, args: [String], stdin: Data? = nil, timeout: Duration = .seconds(45)) async throws -> Data {
+        let res = try await runProcess(
+            executable: "/usr/bin/python3",
+            arguments: ["-IB", script.path] + args,
+            stdin: stdin,
+            timeout: timeout,
+            maxOutputBytes: 64 * 1024 * 1024
+        )
+        if res.data.isEmpty && res.status != 0 {
+            throw RemoteActionError(message: "远程来源操作失败，请检查 Python 环境")
+        }
+        return res.data
     }
 
     private func remoteScriptURL() throws -> URL {
@@ -437,6 +588,16 @@ struct RemoteActionError: LocalizedError, Sendable {
             throw RemoteActionError(message: "缺少内置脚本 remote.py")
         }
         return url
+    }
+
+    func fetchRemoteDetail(id: String) async throws -> RemoteSource {
+        let script = try remoteScriptURL()
+        let data = try await Self.runRemote(at: script, args: ["get", id])
+        let decoded = try JSONDecoder().decode(RemoteEnvelope.self, from: data)
+        guard decoded.ok, let detail = decoded.source else {
+            throw RemoteActionError(message: decoded.error ?? "读取远程来源详情失败")
+        }
+        return detail
     }
 
     func saveRemote(id: String?, request: RemoteSaveRequest) async throws -> RemoteSource {
@@ -448,7 +609,7 @@ struct RemoteActionError: LocalizedError, Sendable {
         guard decoded.ok, let saved = decoded.source else {
             throw RemoteActionError(message: decoded.error ?? "保存远程来源失败")
         }
-        await refresh(syncRemote: false)
+        await refresh(syncRemote: false, allowAutoRemoteSync: false)
         return saved
     }
 
@@ -460,7 +621,7 @@ struct RemoteActionError: LocalizedError, Sendable {
             throw RemoteActionError(message: decoded.error ?? "删除远程来源失败")
         }
         if source == id { source = "" }
-        await refresh(syncRemote: false)
+        await refresh(syncRemote: false, allowAutoRemoteSync: false)
     }
 
     func setRemoteEnabled(id: String, enabled: Bool) async throws {
@@ -486,43 +647,81 @@ struct RemoteActionError: LocalizedError, Sendable {
         guard decoded.ok else {
             throw RemoteActionError(message: decoded.error ?? "导入快照失败")
         }
-        await refresh(syncRemote: false)
+        await refresh(syncRemote: false, allowAutoRemoteSync: false)
         return decoded
     }
 
-    func syncRemotes(id: String? = nil, dueOnly: Bool = false) async {
-        guard !syncingRemotes else { return }
-        guard let script = Bundle.main.url(forResource: "remote", withExtension: "py") else { return }
+    @discardableResult
+    func syncRemotes(id: String? = nil, dueOnly: Bool = false) async -> SyncFeedback {
+        guard !syncingRemotes else {
+            return SyncFeedback(ok: false, message: "正在同步远程来源，请稍候", isError: false)
+        }
+        guard let script = Bundle.main.url(forResource: "remote", withExtension: "py") else {
+            return SyncFeedback(ok: false, message: "缺少内置脚本 remote.py", isError: true)
+        }
         syncingRemotes = true
         defer { syncingRemotes = false }
         var args = ["sync"]
         if let id { args.append(id) }
         else if dueOnly { args.append("--due-only") }
+        let onlineCount = activeSources.filter { $0.kind != "snapshot" }.count
+        let timeoutSec = id != nil ? 45 : min(300, max(60, onlineCount * 30 + 15))
         do {
-            let data = try await Self.runRemote(at: script, args: args)
+            let data = try await Self.runRemote(at: script, args: args, timeout: .seconds(timeoutSec))
             let result = try JSONDecoder().decode(RemoteSyncResult.self, from: data)
             if result.updated == true || id != nil {
-                await refresh(syncRemote: false)
+                await refresh(syncRemote: false, allowAutoRemoteSync: false)
             }
+            guard result.ok else {
+                let msg = result.error ?? "远程同步失败"
+                if id != nil { self.error = msg }
+                return SyncFeedback(ok: false, message: msg, isError: true)
+            }
+            let syncedCount = result.synced?.count ?? 0
+            let errs = result.errors ?? [:]
+            let attempted = result.attempted ?? (syncedCount + errs.count)
+            if attempted == 0 {
+                return SyncFeedback(ok: true, message: "没有可同步的已启用在线来源", isError: false)
+            }
+            if errs.isEmpty {
+                return SyncFeedback(ok: true, message: "已完成同步（\(syncedCount) 个来源）", isError: false)
+            }
+            if syncedCount == 0 {
+                let firstErr = errs.values.sorted().first ?? "远程同步失败"
+                let msg = id != nil ? firstErr : "同步失败（\(errs.count) 个来源）：\(firstErr)"
+                if id != nil { self.error = msg }
+                return SyncFeedback(ok: false, message: msg, isError: true)
+            }
+            return SyncFeedback(ok: false, message: "同步完成：成功 \(syncedCount) 个，失败 \(errs.count) 个", isError: true)
         } catch {
-            // Errors are persisted per source when remote.py runs; ignore unexpected runner issues silently during background sync.
+            let msg = "远程同步失败：\(error.localizedDescription)"
             if id != nil {
-                self.error = "远程同步失败：\(error.localizedDescription)"
+                self.error = msg
             }
+            return SyncFeedback(ok: false, message: msg, isError: true)
         }
     }
 
-    func refresh(forceFX: Bool = false, syncRemote: Bool = false) async {
+    func refresh(forceFX: Bool = false, syncRemote: Bool = false, allowAutoRemoteSync: Bool = true) async {
         Task { await fx.refresh(force: forceFX) }
-        guard !busy else { return }
+        guard !busy else {
+            pendingRefresh = true
+            if syncRemote { pendingSyncRemote = true }
+            return
+        }
         busy = true
         let target = requestedZone
         let persist = persistProjectLabels && !pendingLabelClear
         pendingLabelClear = false
+        pendingRefresh = false
+        let queuedSync = pendingSyncRemote
+        pendingSyncRemote = false
         defer {
             busy = false
-            if requestedZone != target || persist != persistProjectLabels || pendingLabelClear {
-                Task { await refresh() }
+            if pendingRefresh || requestedZone != target || persist != persistProjectLabels || pendingLabelClear {
+                let nextSync = pendingSyncRemote || queuedSync
+                pendingSyncRemote = false
+                Task { await refresh(syncRemote: nextSync, allowAutoRemoteSync: nextSync) }
             }
         }
         do {
@@ -538,7 +737,7 @@ struct RemoteActionError: LocalizedError, Sendable {
             error = snapshot.warnings.isEmpty ? "" : "部分记录异常 " + snapshot.warnings.joined(separator:", ")
             if syncRemote {
                 Task { await self.syncRemotes(dueOnly: false) }
-            } else if snapshot.sources.contains(where: { $0.enabled && $0.autoSync && $0.kind != "snapshot" }) {
+            } else if allowAutoRemoteSync && snapshot.sources.contains(where: { $0.enabled && $0.autoSync && $0.kind != "snapshot" }) {
                 Task { await self.syncRemotes(dueOnly: true) }
             }
         } catch { self.error = "读取失败，请检查 Python 和本地日志权限" }

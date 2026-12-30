@@ -118,9 +118,31 @@ struct RemoteSource: Decodable, Sendable, Identifiable, Hashable {
     let records: Int
     let endpoint: String
     let hasToken: Bool
+    let allowInsecureHttp: Bool
     let port: Int
     let python: String
     let identity: String
+
+    init(
+        id: String, name: String, kind: String, enabled: Bool, autoSync: Bool,
+        lastSync: Int, lastError: String, records: Int, endpoint: String, hasToken: Bool,
+        allowInsecureHttp: Bool = false, port: Int, python: String, identity: String
+    ) {
+        self.id = id
+        self.name = name
+        self.kind = kind
+        self.enabled = enabled
+        self.autoSync = autoSync
+        self.lastSync = lastSync
+        self.lastError = lastError
+        self.records = records
+        self.endpoint = endpoint
+        self.hasToken = hasToken
+        self.allowInsecureHttp = allowInsecureHttp
+        self.port = port
+        self.python = python
+        self.identity = identity
+    }
 
     enum CodingKeys: String, CodingKey {
         case id, name, kind, enabled
@@ -129,7 +151,26 @@ struct RemoteSource: Decodable, Sendable, Identifiable, Hashable {
         case lastError = "last_error"
         case records, endpoint
         case hasToken = "has_token"
+        case allowInsecureHttp = "allow_insecure_http"
         case port, python, identity
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        kind = try c.decode(String.self, forKey: .kind)
+        enabled = try c.decode(Bool.self, forKey: .enabled)
+        autoSync = try c.decode(Bool.self, forKey: .autoSync)
+        lastSync = try c.decode(Int.self, forKey: .lastSync)
+        lastError = try c.decode(String.self, forKey: .lastError)
+        records = try c.decode(Int.self, forKey: .records)
+        endpoint = try c.decode(String.self, forKey: .endpoint)
+        hasToken = try c.decode(Bool.self, forKey: .hasToken)
+        allowInsecureHttp = try c.decodeIfPresent(Bool.self, forKey: .allowInsecureHttp) ?? false
+        port = try c.decode(Int.self, forKey: .port)
+        python = try c.decode(String.self, forKey: .python)
+        identity = try c.decode(String.self, forKey: .identity)
     }
 
     var kindLabel: String {
@@ -189,23 +230,29 @@ func resolveRate(for model: String, prices: [String: [Double]], overrides: [Stri
     return (nil, .missing)
 }
 
+func clampedAdd(_ a: Int, _ b: Int) -> Int {
+    let (sum, overflow) = a.addingReportingOverflow(b)
+    if overflow { return b >= 0 ? Int.max : 0 }
+    return sum
+}
+
 struct Total {
     var tokens = 0, requests = 0, cached = 0, input = 0, unknown = 0, fallbackTokens = 0
     var cost = 0.0, fallbackCost = 0.0
     mutating func add(_ row: Entry, rate: [Double]?, source: PriceSource = .reference) {
-        let amount = row.tokens.reduce(0,+)
-        tokens += amount
-        requests += row.count
-        cached += row.tokens[2]
-        input += amount - row.tokens[1]
+        let amount = row.tokens.reduce(0, clampedAdd)
+        tokens = clampedAdd(tokens, amount)
+        requests = clampedAdd(requests, row.count)
+        cached = clampedAdd(cached, row.tokens[2])
+        input = clampedAdd(input, max(0, amount - row.tokens[1]))
         if let rate {
             let delta = zip(row.tokens,rate).reduce(0.0) { $0 + Double($1.0) * $1.1 } / 1e6
             cost += delta
             if source == .fallback {
-                fallbackTokens += amount
+                fallbackTokens = clampedAdd(fallbackTokens, amount)
                 fallbackCost += delta
             }
-        } else { unknown += amount }
+        } else { unknown = clampedAdd(unknown, amount) }
     }
     var money: String { cost.formatted(.currency(code:"USD").locale(Locale(identifier:"en_US"))) }
     var hit: String { input == 0 ? "—" : (Double(cached)/Double(input)).formatted(.percent.precision(.fractionLength(1))) }
@@ -269,16 +316,16 @@ struct Report {
          agent: String = "", group: Int = 0, source: String = "", sourceNames: [String: String] = [:],
          included: Set<String>? = nil, now: Date = .now, calendar: Calendar = .current,
          projectScope: ProjectScope = .all, sortByCost: Bool = false, projects: [String: ProjectInfo] = [:],
-         pinnedProjects: [String] = [], aliases: [String: String] = [:],
+         pinnedProjects: [String] = [], modelAliases: [String: String] = [:], projectAliases: [String: String] = [:],
          overrides: [String: [Double]] = [:], canonicalModels: [String: String] = [:]) {
         let end = dayKey(now, calendar: calendar)
         let start = days == 0 ? "" : dayKey(calendar.date(byAdding:.day,value:1-days,to:now)!, calendar: calendar)
         for r in rows where included?.contains(r.app) ?? true {
-            let value = r.tokens.reduce(0,+)
-            models[r.model,default:0] += value
+            let value = r.tokens.reduce(0, clampedAdd)
+            models[r.model,default:0] = clampedAdd(models[r.model,default:0], value)
             guard source.isEmpty || source == r.source else { continue }
             let (rate, priceSource) = resolveRate(for: r.model, prices: prices, overrides: overrides,
-                                                  aliases: aliases, canonicalModels: canonicalModels)
+                                                  aliases: modelAliases, canonicalModels: canonicalModels)
             if r.day == end { currentDay.add(r, rate: rate, source: priceSource) }
             guard projectScope.includes(r.project), agent.isEmpty || agent == r.app else { continue }
             if r.source != "local" {
@@ -287,21 +334,21 @@ struct Report {
             }
             daily[r.day, default: Total()].add(r, rate: rate, source: priceSource)
             guard selected.isEmpty ? (r.day >= start && r.day <= end) : r.day == selected else { continue }
-            sourceTokens[r.source, default: 0] += value
-            if r.source != "local" { remoteTokens += value }
+            sourceTokens[r.source, default: 0] = clampedAdd(sourceTokens[r.source, default: 0], value)
+            if r.source != "local" { remoteTokens = clampedAdd(remoteTokens, value) }
             sum.add(r, rate: rate, source: priceSource)
             if priceSource == .fallback { fallbackModels.insert(r.model) }
             let first = projectAgents[r.project] == nil
             if r.project.isEmpty {
-                unassignedTokens += value
+                unassignedTokens = clampedAdd(unassignedTokens, value)
             } else if projects[r.project]?.kind == "git" {
-                gitTokens += value
+                gitTokens = clampedAdd(gitTokens, value)
                 if first { gitProjectCount += 1 }
             } else {
-                dirTokens += value
+                dirTokens = clampedAdd(dirTokens, value)
                 if first { dirProjectCount += 1 }
             }
-            projectAgents[r.project, default: [:]][r.app, default: 0] += value
+            projectAgents[r.project, default: [:]][r.app, default: 0] = clampedAdd(projectAgents[r.project, default: [:]][r.app, default: 0], value)
             let key: String
             switch group {
             case 1: key = r.model
@@ -317,7 +364,7 @@ struct Report {
         }
         var pins = [String: Int]()
         if group == 3 {
-            projectNames = ProjectNames(projects: projects, aliases: aliases)
+            projectNames = ProjectNames(projects: projects, aliases: projectAliases)
             for (index, pid) in pinnedProjects.enumerated() where !pid.isEmpty && groups[pid] != nil && pins[pid] == nil {
                 pins[pid] = index
             }

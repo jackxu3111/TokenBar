@@ -169,6 +169,44 @@ import SwiftUI
         precondition(zeroCustom.source == .custom && zeroCustom.rate == [0,0,0,0])
         let zeroCostReport = Report(rows: [unpricedEntry], prices: ["*": [0, 0, 0, 0]])
         precondition(zeroCostReport.sum.cost == 0 && zeroCostReport.sum.fallbackTokens == 1000000)
+        // CDX-05: Store.report must use snapshot.aliases for pricing and projectAliases for project titles.
+        let aliasPid = "0123456789abcdef"
+        let aliasEntry = try JSONDecoder().decode(Entry.self, from: Data("[\"2025-01-01\",\"gemini\",\"gemini-3-pro\",\"s\",1,1000000,0,0,0,\"local\",false,\"\(aliasPid)\"]".utf8))
+        let aliasSnap = Snapshot(
+            rows: [aliasEntry],
+            prices: ["gemini-3-pro": [1, 1, 1, 1], "gemini-3-pro-preview": [2, 2, 2, 2], "*": [0.3, 1.2, 0.006, 0]],
+            warnings: [],
+            aliases: ["gemini-3-pro": "gemini-3-pro-preview"],
+            detected: [],
+            projects: [aliasPid: ProjectInfo(name: "Orig", kind: "git", code: "aaaa")]
+        )
+        let aliasStore = Store(fx: fx, automatic: false, defaults: defaults)
+        aliasStore.snapshot = aliasSnap
+        aliasStore.days = 0
+        aliasStore.group = 3
+        aliasStore.overrides = ["gemini-3-pro-preview": [5, 20, 0.5, 0]]
+        aliasStore.setProjectAlias("我的项目", for: aliasPid)
+        precondition(aliasStore.priceResolution(for: "gemini-3-pro").source == .inheritedCustom)
+        let aliasReport = aliasStore.report
+        precondition(abs(aliasReport.sum.cost - 5.0) < 1e-12)
+        precondition(aliasReport.projectNames?[aliasPid] == "我的项目")
+        // CDX-06: clampedAdd avoids signed 64-bit overflow trap.
+        let hugeEntry = try JSONDecoder().decode(Entry.self, from: Data("[\"2025-01-01\",\"codex\",\"m\",\"s\",1,\(Int.max - 10),100,0,0]".utf8))
+        var hugeTotal = Total()
+        hugeTotal.add(hugeEntry, rate: nil)
+        precondition(hugeTotal.tokens == Int.max)
+        // AUD-12: subprocess timeout cancels hung script promptly.
+        let slowProbe = path.deletingLastPathComponent().appendingPathComponent(UUID().uuidString + "-slow.py")
+        defer { try? FileManager.default.removeItem(at: slowProbe) }
+        try "import time; time.sleep(5)".write(to: slowProbe, atomically: true, encoding: .utf8)
+        let started = ContinuousClock.now
+        var didTimeout = false
+        do {
+            _ = try await Store.runRemote(at: slowProbe, args: [], timeout: .milliseconds(300))
+        } catch {
+            didTimeout = true
+        }
+        precondition(didTimeout && started.duration(to: .now) < .seconds(2))
         store.snapshot = snapshot
         store.overrides = original
         defaults.removeObject(forKey:"rates")

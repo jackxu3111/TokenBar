@@ -44,9 +44,9 @@ struct RemoteSettings: View {
                 if hasOnlineSources {
                     Button(store.syncingRemotes ? "同步中…" : "全部同步", systemImage: "arrow.triangle.2.circlepath") {
                         Task {
-                            await store.syncRemotes(dueOnly: false)
-                            notice = "已完成远程同步"
-                            noticeIsError = false
+                            let feedback = await store.syncRemotes(dueOnly: false)
+                            notice = feedback.message
+                            noticeIsError = feedback.isError
                         }
                     }.controlSize(.small).disabled(store.syncingRemotes)
                 }
@@ -147,16 +147,9 @@ struct RemoteSettings: View {
                 } else {
                     Button("同步") {
                         Task {
-                            await store.syncRemotes(id: item.id, dueOnly: false)
-                            if let refreshed = store.snapshot.sources.first(where: { $0.id == item.id }) {
-                                if refreshed.lastError.isEmpty {
-                                    notice = "「\(item.name)」同步完成"
-                                    noticeIsError = false
-                                } else {
-                                    notice = refreshed.lastError
-                                    noticeIsError = true
-                                }
-                            }
+                            let feedback = await store.syncRemotes(id: item.id, dueOnly: false)
+                            notice = feedback.ok ? "「\(item.name)」同步完成" : feedback.message
+                            noticeIsError = feedback.isError
                         }
                     }.controlSize(.small).disabled(store.syncingRemotes)
                 }
@@ -235,8 +228,9 @@ private struct RemoteEditor: View {
     @State private var url = ""
     @State private var token = ""
     @State private var clearToken = false
+    @State private var allowInsecureHttp = false
     @State private var target = ""
-    @State private var port = "22"
+    @State private var port = ""
     @State private var python = "python3"
     @State private var identity = ""
     @State private var autoSync = true
@@ -313,11 +307,25 @@ private struct RemoteEditor: View {
                 autoSync = existing.autoSync
                 if existing.kind == "http" {
                     url = existing.endpoint
+                    allowInsecureHttp = existing.allowInsecureHttp
                 } else if existing.kind == "ssh" {
                     target = existing.endpoint
-                    port = String(existing.port)
+                    port = existing.port > 0 ? String(existing.port) : ""
                     python = existing.python
                     identity = existing.identity
+                }
+                Task {
+                    if let detail = try? await store.fetchRemoteDetail(id: existing.id) {
+                        if detail.kind == "http" {
+                            url = detail.endpoint
+                            allowInsecureHttp = detail.allowInsecureHttp
+                        } else if detail.kind == "ssh" {
+                            target = detail.endpoint
+                            port = detail.port > 0 ? String(detail.port) : ""
+                            python = detail.python
+                            identity = detail.identity
+                        }
+                    }
                 }
             } else {
                 kind = initialKind
@@ -338,6 +346,7 @@ private struct RemoteEditor: View {
             if existing?.hasToken == true {
                 Toggle("清除已保存的令牌", isOn: $clearToken).font(.caption)
             }
+            Toggle("允许内网 / Tailscale 明文 HTTP 传输令牌（仅限私有网段）", isOn: $allowInsecureHttp).font(.caption)
             Toggle("刷新时自动同步（每 5 分钟检查一次）", isOn: $autoSync).font(.callout)
         }.padding(12).glassInset(radius: 12)
     }
@@ -383,7 +392,16 @@ private struct RemoteEditor: View {
         }.padding(12).glassInset(radius: 12)
     }
 
-    private func buildRequest() -> RemoteSaveRequest {
+    private func parsedSSHPort() throws -> Int? {
+        let raw = port.trimmingCharacters(in: .whitespacesAndNewlines)
+        if raw.isEmpty { return nil }
+        guard raw.allSatisfy({ $0.isASCII && $0.isNumber }), let num = Int(raw), (1...65535).contains(num) else {
+            throw RemoteActionError(message: "SSH 端口需为 1–65535 的整数")
+        }
+        return num
+    }
+
+    private func buildRequest() throws -> RemoteSaveRequest {
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         if kind == "http" {
             return RemoteSaveRequest(
@@ -394,6 +412,7 @@ private struct RemoteEditor: View {
                 token: clearToken ? "" : token,
                 keep_token: !clearToken,
                 clear_token: clearToken,
+                allow_insecure_http: allowInsecureHttp,
                 source_id: existing?.id
             )
         }
@@ -403,7 +422,7 @@ private struct RemoteEditor: View {
                 kind: isEditing ? nil : "ssh",
                 auto_sync: autoSync,
                 target: target.trimmingCharacters(in: .whitespacesAndNewlines),
-                port: Int(port.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 22,
+                port: try parsedSSHPort(),
                 python: python.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "python3" : python.trimmingCharacters(in: .whitespacesAndNewlines),
                 identity: identity.trimmingCharacters(in: .whitespacesAndNewlines),
                 source_id: existing?.id
@@ -415,9 +434,9 @@ private struct RemoteEditor: View {
     private func runTest() async {
         testing = true
         defer { testing = false }
-        var req = buildRequest()
-        req.kind = kind
         do {
+            var req = try buildRequest()
+            req.kind = kind
             let res = try await store.testRemote(request: req)
             if res.ok {
                 let list = (res.agents ?? []).map { names[$0] ?? $0 }.joined(separator: "、")
@@ -453,12 +472,15 @@ private struct RemoteEditor: View {
                 }
                 return
             }
-            let saved = try await store.saveRemote(id: existing?.id, request: buildRequest())
-            await store.syncRemotes(id: saved.id, dueOnly: false)
-            if let refreshed = store.snapshot.sources.first(where: { $0.id == saved.id }), !refreshed.lastError.isEmpty {
-                onClose("已保存「\(saved.name)」，但首次同步失败：\(refreshed.lastError)", true)
-            } else {
+            let req = try buildRequest()
+            let saved = try await store.saveRemote(id: existing?.id, request: req)
+            let feedback = await store.syncRemotes(id: saved.id, dueOnly: false)
+            if feedback.isError {
+                onClose("已保存「\(saved.name)」，但首次同步失败：\(feedback.message)", true)
+            } else if feedback.ok {
                 onClose("已保存并同步「\(saved.name)」", false)
+            } else {
+                onClose("已保存「\(saved.name)」（\(feedback.message)）", false)
             }
         } catch {
             status = error.localizedDescription
