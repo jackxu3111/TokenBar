@@ -31,6 +31,7 @@ namespace TokenBar
         public long records { get; set; }
         public string endpoint { get; set; }
         public bool has_token { get; set; }
+        public bool allow_insecure_http { get; set; }
         public int port { get; set; }
         public string python { get; set; }
         public string identity { get; set; }
@@ -44,8 +45,18 @@ namespace TokenBar
         }
     }
 
+    public sealed class SyncFeedback
+    {
+        public bool Ok;
+        public bool IsError;
+        public string Message;
+    }
+
     public static class RemoteClient
     {
+        const int MaxOutputBytes = 64 * 1024 * 1024;
+        const int MaxStderrBytes = 64 * 1024;
+
         static string QuoteArg(string arg)
         {
             if (arg == null) return "\"\"";
@@ -64,7 +75,45 @@ namespace TokenBar
             return sb.ToString();
         }
 
-        public static async Task<Dictionary<string, object>> RunAsync(string[] args, string stdinJson = null, int timeoutMs = 35000)
+        static async Task<byte[]> ReadBoundedAsync(Stream stream, int maxBytes, Action onOverflow)
+        {
+            var buf = new byte[65536];
+            using (var ms = new MemoryStream())
+            {
+                int total = 0;
+                while (true)
+                {
+                    int read = await stream.ReadAsync(buf, 0, buf.Length).ConfigureAwait(false);
+                    if (read <= 0) break;
+                    total += read;
+                    if (total > maxBytes)
+                    {
+                        if (onOverflow != null) onOverflow();
+                        return null;
+                    }
+                    ms.Write(buf, 0, read);
+                }
+                return ms.ToArray();
+            }
+        }
+
+        static async Task DrainStderrAsync(Stream stream, int maxBytes)
+        {
+            var buf = new byte[16384];
+            int seen = 0;
+            try
+            {
+                while (true)
+                {
+                    int read = await stream.ReadAsync(buf, 0, buf.Length).ConfigureAwait(false);
+                    if (read <= 0) break;
+                    if (seen < maxBytes) seen += read;
+                }
+            }
+            catch (Exception) { }
+        }
+
+        public static async Task<Dictionary<string, object>> RunAsync(string[] args, string stdinJson = null, int timeoutMs = 45000)
         {
             string root = AppDomain.CurrentDomain.BaseDirectory;
             string joined = String.Join(" ", args.Select(QuoteArg));
@@ -77,30 +126,57 @@ namespace TokenBar
                 CreateNoWindow = true,
                 RedirectStandardInput = true,
                 RedirectStandardOutput = true,
+                RedirectStandardError = true,
                 StandardOutputEncoding = Encoding.UTF8
             };
-            using (var p = Process.Start(start))
+            try
             {
-                if (stdinJson != null)
+                using (var p = Process.Start(start))
                 {
-                    byte[] bytes = Encoding.UTF8.GetBytes(stdinJson);
-                    await p.StandardInput.BaseStream.WriteAsync(bytes, 0, bytes.Length).ConfigureAwait(false);
-                    await p.StandardInput.BaseStream.FlushAsync().ConfigureAwait(false);
+                    if (p == null)
+                        return new Dictionary<string, object> { { "ok", false }, { "error", "无法启动 Python 运行时" } };
+                    bool overflow = false;
+                    Action killSafe = () => { try { if (!p.HasExited) p.Kill(); } catch (Exception) { } };
+                    var writeTask = Task.Run(async () =>
+                    {
+                        try
+                        {
+                            if (stdinJson != null)
+                            {
+                                byte[] bytes = Encoding.UTF8.GetBytes(stdinJson);
+                                await p.StandardInput.BaseStream.WriteAsync(bytes, 0, bytes.Length).ConfigureAwait(false);
+                                await p.StandardInput.BaseStream.FlushAsync().ConfigureAwait(false);
+                            }
+                        }
+                        catch (Exception) { }
+                        finally
+                        {
+                            try { p.StandardInput.Close(); } catch (Exception) { }
+                        }
+                    });
+                    var outTask = ReadBoundedAsync(p.StandardOutput.BaseStream, MaxOutputBytes, () => { overflow = true; killSafe(); });
+                    var errTask = DrainStderrAsync(p.StandardError.BaseStream, MaxStderrBytes);
+                    var allIo = Task.WhenAll(writeTask, outTask, errTask);
+                    if (await Task.WhenAny(allIo, Task.Delay(timeoutMs)).ConfigureAwait(false) != allIo)
+                    {
+                        killSafe();
+                        return new Dictionary<string, object> { { "ok", false }, { "error", "远程操作超时" } };
+                    }
+                    if (overflow)
+                        return new Dictionary<string, object> { { "ok", false }, { "error", "远程返回超过 64 MB 上限" } };
+                    try { p.WaitForExit(3000); } catch (Exception) { }
+                    byte[] rawBytes = await outTask.ConfigureAwait(false) ?? new byte[0];
+                    string raw = Encoding.UTF8.GetString(rawBytes).Trim();
+                    if (raw == "")
+                        return new Dictionary<string, object> { { "ok", p.ExitCode == 0 }, { "error", p.ExitCode == 0 ? "" : "远程来源操作失败，请检查运行环境" } };
+                    var parsed = new JavaScriptSerializer { MaxJsonLength = 64 * 1024 * 1024 }
+                        .Deserialize<Dictionary<string, object>>(raw);
+                    return parsed ?? new Dictionary<string, object> { { "ok", false }, { "error", "返回数据格式无效" } };
                 }
-                p.StandardInput.Close();
-                var read = p.StandardOutput.ReadToEndAsync();
-                if (await Task.WhenAny(read, Task.Delay(timeoutMs)).ConfigureAwait(false) != read)
-                {
-                    try { p.Kill(); } catch (Exception) { }
-                    return new Dictionary<string, object> { { "ok", false }, { "error", "远程操作超时" } };
-                }
-                p.WaitForExit();
-                string raw = (await read.ConfigureAwait(false) ?? "").Trim();
-                if (raw == "")
-                    return new Dictionary<string, object> { { "ok", p.ExitCode == 0 }, { "error", p.ExitCode == 0 ? "" : "远程来源操作失败，请检查运行环境" } };
-                var parsed = new JavaScriptSerializer { MaxJsonLength = 64 * 1024 * 1024 }
-                    .Deserialize<Dictionary<string, object>>(raw);
-                return parsed ?? new Dictionary<string, object> { { "ok", false }, { "error", "返回数据格式无效" } };
+            }
+            catch (Exception)
+            {
+                return new Dictionary<string, object> { { "ok", false }, { "error", "远程来源操作失败，请检查运行环境" } };
             }
         }
     }
@@ -233,44 +309,79 @@ namespace TokenBar
                 UseShellExecute = false,
                 CreateNoWindow = true,
                 RedirectStandardOutput = true,
+                RedirectStandardError = true,
                 StandardOutputEncoding = Encoding.UTF8
             };
             using (var p = Process.Start(start))
             {
-                var read = p.StandardOutput.ReadToEndAsync();
-                if (await Task.WhenAny(read, Task.Delay(180000)).ConfigureAwait(false) != read)
+                if (p == null) throw new InvalidDataException("无法启动 Python 运行时");
+                bool overflow = false;
+                Action killSafe = () => { try { if (!p.HasExited) p.Kill(); } catch (Exception) { } };
+                const int maxBytes = 128 * 1024 * 1024;
+                var buf = new byte[65536];
+                var outTask = Task.Run(async () =>
                 {
-                    p.Kill();
+                    using (var ms = new MemoryStream())
+                    {
+                        int total = 0;
+                        while (true)
+                        {
+                            int n = await p.StandardOutput.BaseStream.ReadAsync(buf, 0, buf.Length).ConfigureAwait(false);
+                            if (n <= 0) break;
+                            total += n;
+                            if (total > maxBytes) { overflow = true; killSafe(); return (byte[])null; }
+                            ms.Write(buf, 0, n);
+                        }
+                        return ms.ToArray();
+                    }
+                });
+                var errTask = Task.Run(async () =>
+                {
+                    var eb = new byte[16384];
+                    try { while (await p.StandardError.BaseStream.ReadAsync(eb, 0, eb.Length).ConfigureAwait(false) > 0) { } }
+                    catch (Exception) { }
+                });
+                var all = Task.WhenAll(outTask, errTask);
+                if (await Task.WhenAny(all, Task.Delay(180000)).ConfigureAwait(false) != all)
+                {
+                    killSafe();
                     throw new TimeoutException("读取用量超时");
                 }
+                if (overflow) throw new InvalidDataException("快照输出超过 128 MB 上限");
                 p.WaitForExit();
                 if (p.ExitCode != 0) throw new InvalidDataException("无法采集，请检查日志权限和运行环境");
-                return new JavaScriptSerializer { MaxJsonLength = 128 * 1024 * 1024 }
-                    .Deserialize<Snapshot>(await read.ConfigureAwait(false));
+                string text = Encoding.UTF8.GetString(await outTask.ConfigureAwait(false) ?? new byte[0]);
+                return new JavaScriptSerializer { MaxJsonLength = 128 * 1024 * 1024 }.Deserialize<Snapshot>(text);
             }
         }
     }
 
     public sealed class Total
     {
+        public static long ClampedAdd(long a, long b)
+        {
+            if (b > 0 && a > long.MaxValue - b) return long.MaxValue;
+            if (b < 0 && a < 0 - b) return 0;
+            return a + b;
+        }
         public long Tokens, Records, Cached, Input, FallbackTokens;
         public double Cost, FallbackCost;
         public void Add(object[] row, double[] prices, PriceSource source = PriceSource.Reference)
         {
-            Records += Convert.ToInt64(row[4]);
+            Records = ClampedAdd(Records, Convert.ToInt64(row[4]));
             for (int i = 0; i < 4; i++)
             {
                 long n = Convert.ToInt64(row[5 + i]);
-                Tokens += n;
-                if (i != 1) Input += n;
-                if (i == 2) Cached += n;
+                Tokens = ClampedAdd(Tokens, n);
+                if (i != 1) Input = ClampedAdd(Input, n);
+                if (i == 2) Cached = ClampedAdd(Cached, n);
                 if (prices != null)
                 {
                     double delta = n * prices[i] / 1000000.0;
                     Cost += delta;
                     if (source == PriceSource.Fallback)
                     {
-                        FallbackTokens += n;
+                        FallbackTokens = ClampedAdd(FallbackTokens, n);
                         FallbackCost += delta;
                     }
                 }
@@ -305,9 +416,9 @@ namespace TokenBar
                 string model = (string)row[2], app = (string)row[1];
                 if (included != null && !included.Contains(app)) continue;
                 long volume = 0;
-                for (int i = 5; i <= 8; i++) volume += Convert.ToInt64(row[i]);
+                for (int i = 5; i <= 8; i++) volume = Total.ClampedAdd(volume, Convert.ToInt64(row[i]));
                 if (!Models.ContainsKey(model)) Models[model] = 0;
-                Models[model] += volume;
+                Models[model] = Total.ClampedAdd(Models[model], volume);
                 string origin = row.Length > 9 && row[9] != null ? row[9].ToString() : "local";
                 if (!String.IsNullOrEmpty(source) && origin != source) continue;
                 PriceSource priceSource;
@@ -329,21 +440,21 @@ namespace TokenBar
                     day > today || (days > 0 && day <= today.AddDays(-days))) continue;
                 Sum.Add(row, rates, priceSource);
                 if (!SourceTokens.ContainsKey(origin)) SourceTokens[origin] = 0;
-                SourceTokens[origin] += volume;
-                if (origin != "local") RemoteTokens += volume;
+                SourceTokens[origin] = Total.ClampedAdd(SourceTokens[origin], volume);
+                if (origin != "local") RemoteTokens = Total.ClampedAdd(RemoteTokens, volume);
 
-                if (pid == "") UnassignedTokens += volume;
+                if (pid == "") UnassignedTokens = Total.ClampedAdd(UnassignedTokens, volume);
                 else
                 {
                     ProjectInfo info = null;
                     if (snap.projects != null) snap.projects.TryGetValue(pid, out info);
-                    if (info != null && info.kind == "git") { GitTokens += volume; gitProjects.Add(pid); }
-                    else { DirTokens += volume; dirProjects.Add(pid); }
+                    if (info != null && info.kind == "git") { GitTokens = Total.ClampedAdd(GitTokens, volume); gitProjects.Add(pid); }
+                    else { DirTokens = Total.ClampedAdd(DirTokens, volume); dirProjects.Add(pid); }
                     projects.Add(pid);
                 }
                 if (!ProjectAgents.ContainsKey(pid)) ProjectAgents[pid] = new Dictionary<string, long>();
                 if (!ProjectAgents[pid].ContainsKey(app)) ProjectAgents[pid][app] = 0;
-                ProjectAgents[pid][app] += volume;
+                ProjectAgents[pid][app] = Total.ClampedAdd(ProjectAgents[pid][app], volume);
 
                 string session = row[3] as string ?? "";
                 string sidShort = session.Length == 0 ? "" : session.Substring(0, Math.Min(10, session.Length));

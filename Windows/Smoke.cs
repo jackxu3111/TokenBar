@@ -290,6 +290,23 @@ namespace TokenBar
             prefs.projectLabels = true;
             memoryLabels.Clear();
 
+            // CDX-06: 64-bit clamped addition protection.
+            if (Total.ClampedAdd(long.MaxValue - 10, 100) != long.MaxValue) return 73;
+            // CDX-11: unknown third-party agent appears immediately and 180 agents render safely.
+            var origRowsForAgents = data.rows;
+            var customAgentRows = new List<object[]>(origRowsForAgents)
+            {
+                new object[] { data.today, "custom-remote-agent", "m", "s", 1, 10, 5, 0, 0, "local", false, "" }
+            };
+            data.rows = customAgentRows.ToArray();
+            if (!VisibleAgents().Contains("custom-remote-agent")) return 74;
+            var manyRows = new List<object[]>(origRowsForAgents);
+            for (int i = 0; i < 180; i++)
+                manyRows.Add(new object[] { data.today, "ext-agent-" + i, "m", "s" + i, 1, 10, 5, 0, 0, "local", false, "" });
+            data.rows = manyRows.ToArray();
+            page = "main"; Render(); UpdateLayout();
+            data.rows = origRowsForAgents;
+
             agent = null; projectScope = null; group = 3; days = 7; sortByCost = false; selected = null; source = "";
             var views = new[]
             {

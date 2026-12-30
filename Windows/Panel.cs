@@ -31,7 +31,7 @@ namespace TokenBar
         }
         static T Put<T>(Canvas parent, T view, double x, double y, double w, double h) where T : FrameworkElement
         {
-            view.Width = w; view.Height = h; Canvas.SetLeft(view, x); Canvas.SetTop(view, y); parent.Children.Add(view); return view;
+            view.Width = Math.Max(0, w); view.Height = Math.Max(0, h); Canvas.SetLeft(view, x); Canvas.SetTop(view, y); parent.Children.Add(view); return view;
         }
         static Border Box(Canvas p, double x, double y, double w, double h, Brush color, double radius = 8) =>
             Put(p, new Border { Background = color, CornerRadius = new CornerRadius(radius) }, x, y, w, h);
@@ -150,6 +150,7 @@ namespace TokenBar
                 string backLabel = (page == "zone" || page == "projects" || page == "remotes") ? "返回设置" : page == "remote-edit" ? "返回列表" : "完成";
                 Chip(p, backLabel, 463, 14, 82, () =>
                 {
+                    if (page == "remote-edit" && editBusy) return;
                     if (page == "zone" || page == "projects" || page == "remotes") { page = "settings"; editingProjectId = null; }
                     else if (page == "remote-edit") page = "remotes";
                     else page = "main";
@@ -334,9 +335,12 @@ namespace TokenBar
                 {
                     string[] parts = key.Split('\t');
                     if (parts.Length >= 3)
-                        title = SourceName(parts[0]) + " · " + NameOf(parts[1]) + " · " + (parts[2].Length == 0 ? "历史汇总" : parts[2]);
+                        title = SourceName(parts[0]) + " · " + NameOf(parts[1]) + " · " + (parts[2].Length == 0 ? "会话未知" : parts[2]);
                     else
-                        title = NameOf(parts[0]) + " · " + (parts.Length > 1 && parts[1].Length > 0 ? parts[1] : "历史汇总");
+                    {
+                        string missingLabel = (!String.IsNullOrEmpty(source) && source != "local") ? "会话未知" : "历史汇总";
+                        title = NameOf(parts[0]) + " · " + (parts.Length > 1 && parts[1].Length > 0 ? parts[1] : missingLabel);
+                    }
                 }
                 else if (group == 3)
                 {

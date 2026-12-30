@@ -14,9 +14,10 @@ namespace TokenBar
     sealed partial class Dashboard
     {
         string remoteNotice = "", confirmDeleteId = null;
-        bool remoteNoticeError, editBusy, editClearToken, editHasToken, editAutoSync = true, editStatusError;
+        bool remoteNoticeError, editBusy, editClearToken, editHasToken, editAllowInsecureHttp, editAutoSync = true, editStatusError;
         string editSourceId = null, editName = "", editKind = "ssh", editUrl = "", editToken = "";
-        string editTarget = "", editPort = "22", editPython = "python3", editIdentity = "", editSnapshotPath = "", editStatus = "";
+        string editTarget = "", editPort = "", editPython = "python3", editIdentity = "", editSnapshotPath = "", editStatus = "";
+        int editSession = 0;
 
         string FormatSyncTime(long unix)
         {
@@ -27,15 +28,17 @@ namespace TokenBar
 
         void OpenRemoteEdit(RemoteSource item, string defaultKind = "ssh")
         {
+            int token = ++editSession;
             editSourceId = item != null ? item.id : null;
             editName = item != null ? item.name : "";
             editKind = item != null ? item.kind : defaultKind;
             editUrl = item != null && item.kind == "http" ? (item.endpoint ?? "") : "";
             editToken = "";
             editHasToken = item != null && item.has_token;
+            editAllowInsecureHttp = item != null && item.allow_insecure_http;
             editClearToken = false;
             editTarget = item != null && item.kind == "ssh" ? (item.endpoint ?? "") : "";
-            editPort = item != null && item.port > 0 ? item.port.ToString() : "22";
+            editPort = item != null && item.port > 0 ? item.port.ToString() : "";
             editPython = item != null && !String.IsNullOrEmpty(item.python) ? item.python : "python3";
             editIdentity = item != null ? (item.identity ?? "") : "";
             editAutoSync = item == null || item.auto_sync;
@@ -45,6 +48,40 @@ namespace TokenBar
             confirmDeleteId = null;
             page = "remote-edit";
             Render();
+            if (item != null && item.kind != "snapshot")
+            {
+                _ = LoadRemoteEditDetailAsync(item.id, token);
+            }
+        }
+
+        async Task LoadRemoteEditDetailAsync(string sourceId, int token)
+        {
+            try
+            {
+                var res = await RemoteClient.RunAsync(new[] { "get", sourceId });
+                if (token != editSession || page != "remote-edit" || editSourceId != sourceId) return;
+                if (!res.ContainsKey("ok") || !Convert.ToBoolean(res["ok"]) || !res.ContainsKey("source")) return;
+                var detail = res["source"] as Dictionary<string, object>;
+                if (detail == null) return;
+                if (editKind == "http")
+                {
+                    if (detail.ContainsKey("endpoint")) editUrl = Convert.ToString(detail["endpoint"]) ?? "";
+                    if (detail.ContainsKey("allow_insecure_http")) editAllowInsecureHttp = Convert.ToBoolean(detail["allow_insecure_http"]);
+                }
+                else if (editKind == "ssh")
+                {
+                    if (detail.ContainsKey("endpoint")) editTarget = Convert.ToString(detail["endpoint"]) ?? "";
+                    if (detail.ContainsKey("identity")) editIdentity = Convert.ToString(detail["identity"]) ?? "";
+                    if (detail.ContainsKey("port"))
+                    {
+                        int p;
+                        editPort = Int32.TryParse(Convert.ToString(detail["port"]), out p) && p > 0 ? p.ToString() : "";
+                    }
+                    if (detail.ContainsKey("python")) editPython = Convert.ToString(detail["python"]) ?? "python3";
+                }
+                Render();
+            }
+            catch (Exception) { }
         }
 
         string PickSnapshotFile()
@@ -113,16 +150,24 @@ namespace TokenBar
                 toggle.Click += async (s, e) =>
                 {
                     bool next = toggle.IsChecked == true;
-                    var res = await RemoteClient.RunAsync(new[] { "update", item.id, "--json", "-" }, Json.Serialize(new Dictionary<string, object> { { "enabled", next } }));
-                    if (res.ContainsKey("ok") && Convert.ToBoolean(res["ok"]))
+                    try
                     {
-                        remoteNotice = (next ? "已启用「" : "已停用「") + item.name + "」";
-                        remoteNoticeError = false;
-                        await ReloadSourcesAsync();
+                        var res = await RemoteClient.RunAsync(new[] { "update", item.id, "--json", "-" }, Json.Serialize(new Dictionary<string, object> { { "enabled", next } }));
+                        if (res.ContainsKey("ok") && Convert.ToBoolean(res["ok"]))
+                        {
+                            remoteNotice = (next ? "已启用「" : "已停用「") + item.name + "」";
+                            remoteNoticeError = false;
+                            await ReloadSourcesAsync();
+                        }
+                        else
+                        {
+                            remoteNotice = res.ContainsKey("error") ? Convert.ToString(res["error"]) : "更新失败";
+                            remoteNoticeError = true;
+                        }
                     }
-                    else
+                    catch (Exception)
                     {
-                        remoteNotice = res.ContainsKey("error") ? Convert.ToString(res["error"]) : "更新失败";
+                        remoteNotice = "更新失败，请检查运行环境";
                         remoteNoticeError = true;
                     }
                     Render();
@@ -140,18 +185,26 @@ namespace TokenBar
                 {
                     Chip(row, "导入", 282, btnY, 62, async () =>
                     {
-                        var file = PickSnapshotFile();
-                        if (String.IsNullOrEmpty(file)) return;
-                        var res = await RemoteClient.RunAsync(new[] { "import", "--id", item.id, "--file", file });
-                        if (res.ContainsKey("ok") && Convert.ToBoolean(res["ok"]))
+                        try
                         {
-                            remoteNotice = $"已为「{item.name}」导入 {res["imported"]} 条记录";
-                            remoteNoticeError = false;
-                            await ReloadSourcesAsync();
+                            var file = PickSnapshotFile();
+                            if (String.IsNullOrEmpty(file)) return;
+                            var res = await RemoteClient.RunAsync(new[] { "import", "--id", item.id, "--file", file });
+                            if (res.ContainsKey("ok") && Convert.ToBoolean(res["ok"]))
+                            {
+                                remoteNotice = $"已为「{item.name}」导入 {res["imported"]} 条记录";
+                                remoteNoticeError = false;
+                                await ReloadSourcesAsync();
+                            }
+                            else
+                            {
+                                remoteNotice = res.ContainsKey("error") ? Convert.ToString(res["error"]) : "导入失败";
+                                remoteNoticeError = true;
+                            }
                         }
-                        else
+                        catch (Exception)
                         {
-                            remoteNotice = res.ContainsKey("error") ? Convert.ToString(res["error"]) : "导入失败";
+                            remoteNotice = "导入失败，请检查文件和运行环境";
                             remoteNoticeError = true;
                         }
                         Render();
@@ -162,17 +215,16 @@ namespace TokenBar
                     Chip(row, "同步", 282, btnY, 62, async () =>
                     {
                         if (syncingRemotes) return;
-                        await SyncRemotesAsync(item.id, false);
-                        var updated = AllSources().FirstOrDefault(x => x.id == item.id);
-                        if (updated != null && !String.IsNullOrEmpty(updated.last_error))
+                        try
                         {
-                            remoteNotice = updated.last_error;
-                            remoteNoticeError = true;
+                            var fb = await SyncRemotesAsync(item.id, false);
+                            remoteNotice = fb.Ok ? $"「{item.name}」同步完成" : fb.Message;
+                            remoteNoticeError = fb.IsError;
                         }
-                        else
+                        catch (Exception)
                         {
-                            remoteNotice = $"「{item.name}」同步完成";
-                            remoteNoticeError = false;
+                            remoteNotice = "同步失败";
+                            remoteNoticeError = true;
                         }
                         Render();
                     }, false, 23);
@@ -182,17 +234,26 @@ namespace TokenBar
                 {
                     Chip(row, "确认", 422, btnY, 44, async () =>
                     {
-                        var res = await RemoteClient.RunAsync(new[] { "delete", item.id });
-                        confirmDeleteId = null;
-                        if (res.ContainsKey("ok") && Convert.ToBoolean(res["ok"]))
+                        try
                         {
-                            remoteNotice = $"已删除「{item.name}」";
-                            remoteNoticeError = false;
-                            await ReloadSourcesAsync();
+                            var res = await RemoteClient.RunAsync(new[] { "delete", item.id });
+                            confirmDeleteId = null;
+                            if (res.ContainsKey("ok") && Convert.ToBoolean(res["ok"]))
+                            {
+                                remoteNotice = $"已删除「{item.name}」";
+                                remoteNoticeError = false;
+                                await ReloadSourcesAsync();
+                            }
+                            else
+                            {
+                                remoteNotice = res.ContainsKey("error") ? Convert.ToString(res["error"]) : "删除失败";
+                                remoteNoticeError = true;
+                            }
                         }
-                        else
+                        catch (Exception)
                         {
-                            remoteNotice = res.ContainsKey("error") ? Convert.ToString(res["error"]) : "删除失败";
+                            confirmDeleteId = null;
+                            remoteNotice = "删除失败，请检查运行环境";
                             remoteNoticeError = true;
                         }
                         Render();
@@ -209,9 +270,17 @@ namespace TokenBar
 
         async Task SyncAllAndNotify()
         {
-            await SyncRemotesAsync(null, false);
-            remoteNotice = "已完成远程同步";
-            remoteNoticeError = false;
+            try
+            {
+                var fb = await SyncRemotesAsync(null, false);
+                remoteNotice = fb.Message;
+                remoteNoticeError = fb.IsError;
+            }
+            catch (Exception)
+            {
+                remoteNotice = "远程同步失败";
+                remoteNoticeError = true;
+            }
             Render();
         }
 
@@ -239,7 +308,7 @@ namespace TokenBar
             PasswordBox tokenBox = null;
             if (editKind == "http")
             {
-                Box(p, 18, 202, 528, 198, Soft, 13);
+                Box(p, 18, 202, 528, 224, Soft, 13);
                 TextAt(p, "接口地址（http:// 或 https://）", 32, 214, 300, 11, Muted);
                 var urlBox = Put(p, new TextBox { Text = editUrl, VerticalContentAlignment = VerticalAlignment.Center, Padding = new Thickness(6, 0, 0, 0) }, 32, 232, 500, 26);
                 urlBox.TextChanged += (s, e) => editUrl = urlBox.Text;
@@ -247,12 +316,16 @@ namespace TokenBar
                 tokenBox = Put(p, new PasswordBox { VerticalContentAlignment = VerticalAlignment.Center, Padding = new Thickness(6, 0, 0, 0), IsEnabled = !editClearToken }, 32, 286, 500, 26);
                 if (!String.IsNullOrEmpty(editToken)) tokenBox.Password = editToken;
                 tokenBox.PasswordChanged += (s, e) => editToken = tokenBox.Password;
+                double optY = 320;
                 if (editHasToken)
                 {
-                    var clearChk = Put(p, new CheckBox { Content = "清除已保存的令牌", IsChecked = editClearToken, FontSize = 11 }, 32, 320, 200, 20);
+                    var clearChk = Put(p, new CheckBox { Content = "清除已保存的令牌", IsChecked = editClearToken, FontSize = 11 }, 32, optY, 200, 20);
                     clearChk.Click += (s, e) => { editClearToken = clearChk.IsChecked == true; tokenBox.IsEnabled = !editClearToken; };
+                    optY += 26;
                 }
-                var autoChk = Put(p, new CheckBox { Content = "刷新时自动同步（每 5 分钟检查一次）", IsChecked = editAutoSync, FontSize = 12 }, 32, 352, 320, 22);
+                var insecureChk = Put(p, new CheckBox { Content = "允许内网 / Tailscale 明文 HTTP 传输令牌（仅限私有网段）", IsChecked = editAllowInsecureHttp, FontSize = 11 }, 32, optY, 460, 20);
+                insecureChk.Click += (s, e) => editAllowInsecureHttp = insecureChk.IsChecked == true;
+                var autoChk = Put(p, new CheckBox { Content = "刷新时自动同步（每 5 分钟检查一次）", IsChecked = editAutoSync, FontSize = 12 }, 32, optY + 28, 320, 22);
                 autoChk.Click += (s, e) => editAutoSync = autoChk.IsChecked == true;
             }
             else if (editKind == "ssh")
@@ -295,24 +368,41 @@ namespace TokenBar
                 Chip(p, editBusy ? "测试中…" : "测试连接", 18, 592, 98, async () =>
                 {
                     if (editBusy) return;
+                    string payloadError;
+                    var payload = BuildEditPayload(true, out payloadError);
+                    if (payloadError != null) { editStatus = payloadError; editStatusError = true; Render(); return; }
+                    int session = editSession;
                     editBusy = true; editStatus = "正在测试连接…"; editStatusError = false; Render();
-                    var res = await RemoteClient.RunAsync(new[] { "test", "--json", "-" }, Json.Serialize(BuildEditPayload(true)));
-                    editBusy = false;
-                    if (res.ContainsKey("ok") && Convert.ToBoolean(res["ok"]))
+                    try
                     {
-                        var rec = res.ContainsKey("records") ? Convert.ToInt64(res["records"]) : 0;
-                        editStatus = $"连接成功 · 读取到 {rec} 条记录";
-                        editStatusError = false;
+                        var res = await RemoteClient.RunAsync(new[] { "test", "--json", "-" }, Json.Serialize(payload));
+                        if (session != editSession) return;
+                        if (res.ContainsKey("ok") && Convert.ToBoolean(res["ok"]))
+                        {
+                            var rec = res.ContainsKey("records") ? Convert.ToInt64(res["records"]) : 0;
+                            editStatus = $"连接成功 · 读取到 {rec} 条记录";
+                            editStatusError = false;
+                        }
+                        else
+                        {
+                            editStatus = res.ContainsKey("error") ? Convert.ToString(res["error"]) : "测试失败";
+                            editStatusError = true;
+                        }
                     }
-                    else
+                    catch (Exception)
                     {
-                        editStatus = res.ContainsKey("error") ? Convert.ToString(res["error"]) : "测试失败";
+                        if (session != editSession) return;
+                        editStatus = "测试失败，请检查运行环境";
                         editStatusError = true;
                     }
-                    Render();
+                    finally
+                    {
+                        if (session == editSession) { editBusy = false; Render(); }
+                    }
                 }, false, 30);
             }
-            Chip(p, "取消", 342, 592, 82, () => { page = "remotes"; Render(); }, false, 30);
+            var cancelBtn = Chip(p, "取消", 342, 592, 82, () => { if (!editBusy) { page = "remotes"; Render(); } }, false, 30);
+            if (editBusy) { cancelBtn.Opacity = 0.5; cancelBtn.IsEnabled = false; }
             Chip(p, editBusy ? "保存中…" : (editKind == "snapshot" ? (isEditing ? "保存" : "导入并保存") : "保存并同步"), 432, 592, 114, async () =>
             {
                 if (editBusy) return;
@@ -320,8 +410,9 @@ namespace TokenBar
             }, true, 30);
         }
 
-        Dictionary<string, object> BuildEditPayload(bool includeKind)
+        Dictionary<string, object> BuildEditPayload(bool includeKind, out string validationError)
         {
+            validationError = null;
             var payload = new Dictionary<string, object> { { "name", (editName ?? "").Trim() } };
             if (includeKind) payload["kind"] = editKind;
             if (!String.IsNullOrEmpty(editSourceId)) payload["source_id"] = editSourceId;
@@ -332,13 +423,26 @@ namespace TokenBar
                 payload["token"] = editClearToken ? "" : (editToken ?? "");
                 payload["keep_token"] = !editClearToken;
                 payload["clear_token"] = editClearToken;
+                payload["allow_insecure_http"] = editAllowInsecureHttp;
             }
             else if (editKind == "ssh")
             {
-                int portNum;
-                if (!Int32.TryParse((editPort ?? "").Trim(), out portNum)) portNum = 22;
+                string rawPort = (editPort ?? "").Trim();
+                if (rawPort == "")
+                {
+                    payload["port"] = null;
+                }
+                else
+                {
+                    int portNum;
+                    if (!rawPort.All(ch => ch >= '0' && ch <= '9') || !Int32.TryParse(rawPort, out portNum) || portNum < 1 || portNum > 65535)
+                    {
+                        validationError = "SSH 端口需为 1–65535 的整数";
+                        return null;
+                    }
+                    payload["port"] = portNum;
+                }
                 payload["target"] = (editTarget ?? "").Trim();
-                payload["port"] = portNum;
                 payload["python"] = String.IsNullOrWhiteSpace(editPython) ? "python3" : editPython.Trim();
                 payload["identity"] = (editIdentity ?? "").Trim();
                 payload["auto_sync"] = editAutoSync;
@@ -348,79 +452,111 @@ namespace TokenBar
 
         async Task SaveRemoteEditAsync()
         {
-            string trimmedName = (editName ?? "").Trim();
-            if (trimmedName == "") { editStatus = "请输入自定义名称"; editStatusError = true; Render(); return; }
+            string frozenSourceId = editSourceId;
+            string frozenKind = editKind;
+            string frozenName = (editName ?? "").Trim();
+            string frozenSnapshotPath = editSnapshotPath;
+            int session = editSession;
+            if (frozenName == "") { editStatus = "请输入自定义名称"; editStatusError = true; Render(); return; }
+            string payloadError = null;
+            Dictionary<string, object> frozenPayload = null;
+            if (frozenKind != "snapshot")
+            {
+                frozenPayload = BuildEditPayload(String.IsNullOrEmpty(frozenSourceId), out payloadError);
+                if (payloadError != null) { editStatus = payloadError; editStatusError = true; Render(); return; }
+            }
             editBusy = true; Render();
             try
             {
-                if (editKind == "snapshot")
+                if (frozenKind == "snapshot")
                 {
-                    if (!String.IsNullOrEmpty(editSourceId))
+                    if (!String.IsNullOrEmpty(frozenSourceId))
                     {
-                        var upd = await RemoteClient.RunAsync(new[] { "update", editSourceId, "--json", "-" }, Json.Serialize(new Dictionary<string, object> { { "name", trimmedName } }));
+                        var upd = await RemoteClient.RunAsync(new[] { "update", frozenSourceId, "--json", "-" }, Json.Serialize(new Dictionary<string, object> { { "name", frozenName } }));
+                        if (session != editSession) return;
                         if (!upd.ContainsKey("ok") || !Convert.ToBoolean(upd["ok"]))
                         {
                             editStatus = upd.ContainsKey("error") ? Convert.ToString(upd["error"]) : "保存失败";
                             editStatusError = true; return;
                         }
-                        if (!String.IsNullOrEmpty(editSnapshotPath))
+                        if (!String.IsNullOrEmpty(frozenSnapshotPath))
                         {
-                            var imp = await RemoteClient.RunAsync(new[] { "import", "--id", editSourceId, "--file", editSnapshotPath });
+                            var imp = await RemoteClient.RunAsync(new[] { "import", "--id", frozenSourceId, "--file", frozenSnapshotPath });
+                            if (session != editSession) return;
                             if (!imp.ContainsKey("ok") || !Convert.ToBoolean(imp["ok"]))
                             {
                                 editStatus = imp.ContainsKey("error") ? Convert.ToString(imp["error"]) : "导入失败";
                                 editStatusError = true; return;
                             }
-                            remoteNotice = $"已更新「{trimmedName}」并导入 {imp["imported"]} 条记录";
+                            remoteNotice = $"已更新「{frozenName}」并导入 {imp["imported"]} 条记录";
                         }
-                        else remoteNotice = $"已更新「{trimmedName}」";
+                        else remoteNotice = $"已更新「{frozenName}」";
                     }
                     else
                     {
-                        if (String.IsNullOrEmpty(editSnapshotPath)) { editStatus = "请选择 JSON 快照文件"; editStatusError = true; return; }
-                        var imp = await RemoteClient.RunAsync(new[] { "import", "--name", trimmedName, "--file", editSnapshotPath });
+                        if (String.IsNullOrEmpty(frozenSnapshotPath)) { editStatus = "请选择 JSON 快照文件"; editStatusError = true; return; }
+                        var imp = await RemoteClient.RunAsync(new[] { "import", "--name", frozenName, "--file", frozenSnapshotPath });
+                        if (session != editSession) return;
                         if (!imp.ContainsKey("ok") || !Convert.ToBoolean(imp["ok"]))
                         {
                             editStatus = imp.ContainsKey("error") ? Convert.ToString(imp["error"]) : "导入失败";
                             editStatusError = true; return;
                         }
-                        remoteNotice = $"已导入「{trimmedName}」（{imp["imported"]} 条记录）";
+                        remoteNotice = $"已导入「{frozenName}」（{imp["imported"]} 条记录）";
                     }
                     remoteNoticeError = false;
                     await ReloadSourcesAsync();
-                    page = "remotes";
+                    if (session == editSession) page = "remotes";
                     return;
                 }
 
-                bool isEditing = !String.IsNullOrEmpty(editSourceId);
-                var args = isEditing ? new[] { "update", editSourceId, "--json", "-" } : new[] { "add", "--json", "-" };
-                var res = await RemoteClient.RunAsync(args, Json.Serialize(BuildEditPayload(!isEditing)));
+                bool isEditing = !String.IsNullOrEmpty(frozenSourceId);
+                var args = isEditing ? new[] { "update", frozenSourceId, "--json", "-" } : new[] { "add", "--json", "-" };
+                var res = await RemoteClient.RunAsync(args, Json.Serialize(frozenPayload));
+                if (session != editSession) return;
                 if (!res.ContainsKey("ok") || !Convert.ToBoolean(res["ok"]))
                 {
                     editStatus = res.ContainsKey("error") ? Convert.ToString(res["error"]) : "保存失败";
                     editStatusError = true; return;
                 }
-                var savedDict = res["source"] as Dictionary<string, object>;
-                string savedId = savedDict != null && savedDict.ContainsKey("id") ? Convert.ToString(savedDict["id"]) : editSourceId;
+                var savedDict = res.ContainsKey("source") ? res["source"] as Dictionary<string, object> : null;
+                string savedId = savedDict != null && savedDict.ContainsKey("id") ? Convert.ToString(savedDict["id"]) : frozenSourceId;
                 await ReloadSourcesAsync();
-                await SyncRemotesAsync(savedId, false);
-                var refreshed = AllSources().FirstOrDefault(x => x.id == savedId);
-                if (refreshed != null && !String.IsNullOrEmpty(refreshed.last_error))
+                if (session != editSession) return;
+                var fb = await SyncRemotesAsync(savedId, false);
+                if (session != editSession) return;
+                if (fb.IsError)
                 {
-                    remoteNotice = $"已保存「{trimmedName}」，但首次同步失败：{refreshed.last_error}";
+                    remoteNotice = $"已保存「{frozenName}」，但首次同步失败：{fb.Message}";
                     remoteNoticeError = true;
+                }
+                else if (fb.Ok)
+                {
+                    remoteNotice = $"已保存并同步「{frozenName}」";
+                    remoteNoticeError = false;
                 }
                 else
                 {
-                    remoteNotice = $"已保存并同步「{trimmedName}」";
+                    remoteNotice = $"已保存「{frozenName}」（{fb.Message}）";
                     remoteNoticeError = false;
                 }
                 page = "remotes";
             }
+            catch (Exception)
+            {
+                if (session == editSession)
+                {
+                    editStatus = "保存失败，请检查运行环境";
+                    editStatusError = true;
+                }
+            }
             finally
             {
-                editBusy = false;
-                Render();
+                if (session == editSession)
+                {
+                    editBusy = false;
+                    Render();
+                }
             }
         }
     }

@@ -65,6 +65,8 @@ namespace TokenBar
         string projectScope = null, priorAgentBeforeProject = "", editingProjectId = null;
         int days = 7, group = 3;
         bool expanded, byCost, busy, dragging, sortByCost, labelClearPending, dialogOpen, syncingRemotes;
+        bool refreshQueued, refreshQueueForce;
+        int refreshGen = 0;
         readonly Dictionary<string, ProjectInfo> memoryLabels = new Dictionary<string, ProjectInfo>();
         DateTime? selected;
         DateTime Today => DateTime.ParseExact(data.today, "yyyy-MM-dd", CultureInfo.InvariantCulture);
@@ -104,7 +106,13 @@ namespace TokenBar
         {
             var keys = source == "" ? (prefs.manual ? prefs.selected.ToArray() : Available()) : data.rows.Where(r => (r.Length > 9 ? (string)r[9] : "local") == source)
                 .Select(r => (string)r[1]).Concat(source == "local" ? data.detected : new string[0]).Distinct().ToArray();
-            return prefs.order.Where(k => keys.Contains(k) && (!prefs.manual || prefs.selected.Contains(k))).ToArray();
+            var filtered = keys.Where(k => !prefs.manual || prefs.selected.Contains(k)).ToArray();
+            var ordered = prefs.order.Where(k => filtered.Contains(k)).ToList();
+            foreach (var k in filtered)
+            {
+                if (!ordered.Contains(k)) ordered.Add(k);
+            }
+            return ordered.ToArray();
         }
         string Money(double n, bool unit = false)
         {
@@ -328,36 +336,56 @@ namespace TokenBar
             editingProjectId = normalized != "" ? normalized : null;
             Render();
         }
-        async Task ReloadAfterRemoteAsync()
+        Task ReloadAfterRemoteAsync()
         {
-            bool persist = prefs.projectLabels && !labelClearPending;
-            var reloaded = await Snapshot.Read(prefs.zone, persist);
-            if (reloaded.rows == null) reloaded.rows = new object[0][];
-            if (reloaded.sources == null) reloaded.sources = new RemoteSource[0];
-            if (reloaded.warnings == null) reloaded.warnings = new string[0];
-            if (!persist) RestoreMemoryLabels(reloaded);
-            data = reloaded;
-            if (source != "" && source != "local" && !ActiveSources().Any(s => s.id == source)) source = "";
-            ValidateFilters();
-            UpdateTray();
+            return RefreshUsage(false, false);
         }
-        async Task SyncRemotesAsync(string id = null, bool dueOnly = false)
+        async Task<SyncFeedback> SyncRemotesAsync(string id = null, bool dueOnly = false)
         {
-            if (syncingRemotes || smoke) return;
+            if (syncingRemotes || smoke)
+                return new SyncFeedback { Ok = false, IsError = false, Message = smoke ? "预览模式不支持同步" : "正在同步远程来源，请稍候" };
             syncingRemotes = true;
             try
             {
                 var args = new List<string> { "sync" };
                 if (!String.IsNullOrEmpty(id)) args.Add(id);
                 else if (dueOnly) args.Add("--due-only");
-                var res = await RemoteClient.RunAsync(args.ToArray(), null, 60000);
+                int onlineCount = ActiveSources().Count(s => s.kind != "snapshot");
+                int timeoutMs = !String.IsNullOrEmpty(id) ? 45000 : Math.Min(300000, Math.Max(60000, onlineCount * 30000 + 15000));
+                var res = await RemoteClient.RunAsync(args.ToArray(), null, timeoutMs);
                 bool updated = res.ContainsKey("updated") && Convert.ToBoolean(res["updated"]);
                 if (updated || !String.IsNullOrEmpty(id))
-                    await ReloadAfterRemoteAsync();
+                    await RefreshUsage(false, false);
+                bool ok = res.ContainsKey("ok") && Convert.ToBoolean(res["ok"]);
+                if (!ok)
+                {
+                    string err = res.ContainsKey("error") ? Convert.ToString(res["error"]) : "远程同步失败";
+                    if (!String.IsNullOrEmpty(id)) error = err;
+                    return new SyncFeedback { Ok = false, IsError = true, Message = err };
+                }
+                var syncedList = res.ContainsKey("synced") ? res["synced"] as System.Collections.ArrayList : null;
+                int syncedCount = syncedList != null ? syncedList.Count : 0;
+                var errDict = res.ContainsKey("errors") ? res["errors"] as Dictionary<string, object> : null;
+                int errCount = errDict != null ? errDict.Count : 0;
+                int attempted = res.ContainsKey("attempted") ? Convert.ToInt32(res["attempted"]) : (syncedCount + errCount);
+                if (attempted == 0)
+                    return new SyncFeedback { Ok = true, IsError = false, Message = "没有可同步的已启用在线来源" };
+                if (errCount == 0)
+                    return new SyncFeedback { Ok = true, IsError = false, Message = $"已完成同步（{syncedCount} 个来源）" };
+                if (syncedCount == 0)
+                {
+                    string firstErr = errDict.OrderBy(kv => kv.Key, StringComparer.Ordinal).Select(kv => Convert.ToString(kv.Value)).FirstOrDefault() ?? "远程同步失败";
+                    string msg = !String.IsNullOrEmpty(id) ? firstErr : $"同步失败（{errCount} 个来源）：{firstErr}";
+                    if (!String.IsNullOrEmpty(id)) error = msg;
+                    return new SyncFeedback { Ok = false, IsError = true, Message = msg };
+                }
+                return new SyncFeedback { Ok = false, IsError = true, Message = $"同步完成：成功 {syncedCount} 个，失败 {errCount} 个" };
             }
             catch (Exception)
             {
-                if (!String.IsNullOrEmpty(id)) error = "远程同步失败";
+                string msg = "远程同步失败";
+                if (!String.IsNullOrEmpty(id)) error = msg;
+                return new SyncFeedback { Ok = false, IsError = true, Message = msg };
             }
             finally
             {
@@ -365,21 +393,28 @@ namespace TokenBar
                 if (IsVisible && (page == "main" || page == "remotes") && !dragging && Mouse.Captured == null) Render();
             }
         }
-        async Task RefreshUsage(bool force = false)
+        async Task RefreshUsage(bool force = false, bool allowAutoRemoteSync = true)
         {
             if (busy)
             {
+                refreshQueued = true;
+                if (force) refreshQueueForce = true;
                 if (!prefs.projectLabels) labelClearPending = true;
                 return;
             }
             bool persist = prefs.projectLabels && !labelClearPending;
             labelClearPending = false;
+            refreshQueued = false;
+            bool queuedForce = refreshQueueForce;
+            refreshQueueForce = false;
+            bool effectiveForce = force || queuedForce;
             busy = true;
+            int gen = ++refreshGen;
             string zone = prefs.zone;
             try
             {
                 var loaded = await Snapshot.Read(zone, persist);
-                if (zone != prefs.zone || persist != prefs.projectLabels || labelClearPending) return;
+                if (gen != refreshGen || zone != prefs.zone || persist != prefs.projectLabels || labelClearPending) return;
                 if (loaded.sources == null) loaded.sources = new RemoteSource[0];
                 if (!persist) RestoreMemoryLabels(loaded);
                 data = loaded; lastZone = zone;
@@ -398,12 +433,12 @@ namespace TokenBar
                 if (IsVisible && page == "main" && !dragging) Render();
                 if (!smoke)
                 {
-                    if (force && ActiveSources().Any(s => s.kind != "snapshot"))
+                    if (effectiveForce && ActiveSources().Any(s => s.kind != "snapshot"))
                         _ = SyncRemotesAsync(null, false);
-                    else if (!force && ActiveSources().Any(s => s.auto_sync && s.kind != "snapshot"))
+                    else if (allowAutoRemoteSync && !effectiveForce && ActiveSources().Any(s => s.auto_sync && s.kind != "snapshot"))
                         _ = SyncRemotesAsync(null, true);
                 }
-                if (force || (DateTime.UtcNow - prefs.checkedUtc).TotalHours >= 6)
+                if (effectiveForce || (DateTime.UtcNow - prefs.checkedUtc).TotalHours >= 6)
                 {
                     try
                     {
@@ -423,7 +458,13 @@ namespace TokenBar
             finally
             {
                 busy = false;
-                if (zone != prefs.zone || persist != prefs.projectLabels || labelClearPending) _ = RefreshUsage();
+                if (refreshQueued || zone != prefs.zone || persist != prefs.projectLabels || labelClearPending)
+                {
+                    bool nextForce = refreshQueueForce;
+                    refreshQueued = false;
+                    refreshQueueForce = false;
+                    _ = RefreshUsage(nextForce, nextForce);
+                }
                 else if (IsVisible && (page == "main" || page == "settings" || page == "projects" || page == "remotes") && !dragging && Mouse.Captured == null) Render();
             }
         }

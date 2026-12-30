@@ -71,14 +71,28 @@ namespace TokenBar
                 return;
             }
             Chip(p, "全部", 21, 56, 48, () => { agent = null; Render(); }, agent == null, 29);
-            double pitch = (width - 58.0) / keys.Length;
+            const double minPitch = 28.0;
+            double availWidth = width - 58.0;
+            int maxSlots = Math.Max(1, (int)Math.Floor(availWidth / minPitch));
+            int hiddenCount = 0;
+            if (keys.Length > maxSlots)
+            {
+                int keep = Math.Max(1, (int)Math.Floor((availWidth - 40.0) / minPitch));
+                var shown = keys.Take(keep).ToList();
+                if (agent != null && !shown.Contains(agent) && keys.Contains(agent))
+                    shown[shown.Count - 1] = agent;
+                hiddenCount = keys.Length - shown.Count;
+                keys = shown.ToArray();
+                availWidth -= 40.0;
+            }
+            double pitch = Math.Max(minPitch, availWidth / keys.Length);
             var tiles = new List<Border>();
-            var hole = Box(p, 0, 56, pitch - 3, 29, Hover); hole.Visibility = Visibility.Hidden;
+            var hole = Box(p, 0, 56, Math.Max(25.0, pitch - 3), 29, Hover); hole.Visibility = Visibility.Hidden;
             for (int n = 0; n < keys.Length; n++)
             {
                 int start = n, slot = n; double x = 72 + n * pitch, origin = 0;
                 string key = keys[n];
-                var tile = Box(p, x, 56, pitch - 3, 29, agent == key ? Hover : Brushes.Transparent);
+                var tile = Box(p, x, 56, Math.Max(25.0, pitch - 3), 29, agent == key ? Hover : Brushes.Transparent);
                 tile.Child = Logo(key, key == "agy" ? 25 : 20);
                 tile.Cursor = Cursors.Hand; tile.ToolTip = NameOf(key) + " · 拖动排序";
                 if (agent == key) { tile.BorderBrush = Blue; tile.BorderThickness = new Thickness(1); }
@@ -124,6 +138,10 @@ namespace TokenBar
                     tile.BeginAnimation(Canvas.LeftProperty, snap);
                 };
                 tile.LostMouseCapture += (s, e) => { if (dragging) { dragging = false; Render(); } };
+            }
+            if (hiddenCount > 0)
+            {
+                Chip(p, "+" + hiddenCount, 17 + width - 40, 56, 36, () => { page = "settings"; Render(); }, false, 29).ToolTip = "在设置中管理全部智能体";
             }
         }
         void SelectAgents(IEnumerable<string> ids)
