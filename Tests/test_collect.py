@@ -279,28 +279,32 @@ class UsageTest(unittest.TestCase):
                     urlopen(Request(url, headers={'Authorization': 'Bearer wrong'}), timeout=5)
                 self.assertEqual(err2.exception.code, 401)
                 db_path = root / 'usage.sqlite'
-                db = remote.open_db(db_path)
-                try:
-                    added = remote.add_source(db, {'name': '阿里云测试机', 'kind': 'http', 'url': url, 'token': 'secret-tok'})
-                    sid = added['id']
-                    self.assertTrue(added['has_token'])
-                    self.assertNotIn('secret-tok', json.dumps(added))
-                    tested = remote.test_source(db, {'kind': 'http', 'url': url, 'source_id': sid, 'keep_token': True})
-                    self.assertTrue(tested['ok'])
-                    self.assertEqual(tested['records'], 1)
-                    synced = remote.sync_sources(db, source_id=sid)
-                    self.assertEqual(synced['synced'], [sid])
-                    self.assertEqual(synced['errors'], {})
-                    self.assertEqual(synced['sources'][0]['records'], 1)
-                    # Updating name keeps token intact.
-                    upd = remote.update_source(db, sid, {'name': '公司 GPU 节点', 'keep_token': True})
-                    self.assertEqual(upd['name'], '公司 GPU 节点')
-                    self.assertTrue(upd['has_token'])
-                    # Delete removes source and events.
-                    remote.delete_source(db, sid)
-                    self.assertEqual(c.list_remote_sources(db), [])
-                finally:
-                    db.close()
+                with patch.dict(os.environ, {'TOKENBAR_SECRET_BACKEND': 'file'}):
+                    db = remote.open_db(db_path)
+                    try:
+                        added = remote.add_source(db, {'name': '阿里云测试机', 'kind': 'http', 'url': url, 'token': 'secret-tok'})
+                        sid = added['id']
+                        self.assertTrue(added['has_token'])
+                        self.assertNotIn('secret-tok', json.dumps(added))
+                        raw_cfg = db.execute('select config from remote_sources where id=?', (sid,)).fetchone()[0]
+                        self.assertNotIn('secret-tok', raw_cfg)
+                        tested = remote.test_source(db, {'kind': 'http', 'url': url, 'source_id': sid, 'keep_token': True})
+                        self.assertTrue(tested['ok'])
+                        self.assertEqual(tested['records'], 1)
+                        synced = remote.sync_sources(db, source_id=sid)
+                        self.assertEqual(synced['synced'], [sid])
+                        self.assertEqual(synced['errors'], {})
+                        self.assertEqual(synced['sources'][0]['records'], 1)
+                        # Updating name keeps token intact.
+                        upd = remote.update_source(db, sid, {'name': '公司 GPU 节点', 'keep_token': True})
+                        self.assertEqual(upd['name'], '公司 GPU 节点')
+                        self.assertTrue(upd['has_token'])
+                        # Delete removes source, events, and secret.
+                        remote.delete_source(db, sid)
+                        self.assertEqual(c.list_remote_sources(db), [])
+                        self.assertIsNone(remote._secret_store(db).get(sid, remote.normalize_http_origin(url)))
+                    finally:
+                        db.close()
             finally:
                 server.shutdown()
                 server.server_close()
@@ -345,20 +349,450 @@ class UsageTest(unittest.TestCase):
         with self.assertRaises(remote.RemoteError):
             remote.validate_ssh_config({'target': 'dev@host', 'identity': '-bad'})
         cmd = remote.build_ssh_command({'target': 'dev@gpu-box', 'port': 2222, 'python': 'python3', 'identity': '~/.ssh/id_test'})
-        self.assertEqual(cmd[:5], ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10'])
+        self.assertEqual(cmd[:7], ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'RequestTTY=no'])
         self.assertIn('-p', cmd)
         self.assertIn('2222', cmd)
         self.assertIn('--', cmd)
-        self.assertEqual(cmd[-2:], ['dev@gpu-box', 'python3 -'])
+        self.assertEqual(cmd[-2:], ['dev@gpu-box', 'python3 -I -B -'])
         self.assertIn('认证失败', remote._friendly_ssh_error('Permission denied (publickey).', 255))
+        self.assertNotIn('secret-leak', remote._friendly_ssh_error('fatal: secret-leak path', 1))
+        for bad_py in ('python3:evil', r'C:\Python\python.exe', '../bin/python3', '/usr/bin/../python3'):
+            with self.assertRaises(remote.RemoteError):
+                remote.validate_ssh_config({'target': 'dev@host', 'python': bad_py})
+        for bad_port in (0, 65536, -1, 22.5, '22.5', 'abc', True):
+            with self.assertRaises(remote.RemoteError):
+                remote.validate_ssh_config({'target': 'dev@host', 'port': bad_port})
+        self.assertEqual(remote.validate_ssh_config({'target': 'dev@host', 'port': ''})['port'], 0)
+        self.assertNotIn('-p', remote.build_ssh_command({'target': 'dev@host', 'port': 0, 'python': 'python3'}))
         fake_payload = json.dumps({'schema': 'tokenbar.remote.v1', 'events': {
             c.digest('claude:s:1'): [1700000000, c.digest('s'), 'claude-sonnet-4-6', 5, 6, 7, 0, 'claude']
         }}).encode('utf-8')
-        mock_proc = type('Proc', (), {'returncode': 0, 'stdout': fake_payload, 'stderr': b''})()
-        with patch.object(remote.subprocess, 'run', return_value=mock_proc) as run_mock:
+        import io
+        class _FakeProc:
+            def __init__(self, out_bytes, rc=0):
+                self.stdin = io.BytesIO()
+                self.stdout = io.BytesIO(out_bytes)
+                self.stderr = io.BytesIO(b'')
+                self.returncode = rc
+                self.killed = False
+            def wait(self, timeout=None):
+                return self.returncode
+            def kill(self):
+                self.killed = True
+        fake_proc = _FakeProc(fake_payload)
+        with patch.object(remote.subprocess, 'Popen', return_value=fake_proc):
             data = remote.fetch_ssh({'target': 'dev@gpu-box', 'port': 22, 'python': 'python3'})
             self.assertEqual(len(data['events']), 1)
-            self.assertTrue(run_mock.call_args.kwargs['input'])
+        huge_proc = _FakeProc(b'x' * 2048)
+        with patch.object(remote, 'MAX_SSH_STDOUT_BYTES', 512), \
+             patch.object(remote.subprocess, 'Popen', return_value=huge_proc):
+            with self.assertRaises(remote.RemoteError):
+                remote.fetch_ssh({'target': 'dev@gpu-box', 'port': 22, 'python': 'python3'})
+            self.assertTrue(huge_proc.killed)
+
+    def test_remote_batch_a_security_and_privacy(self):
+        import gzip
+        import remote
+        import remote_agent
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        # AUD-01: Reject all HTTP redirects and never leak Authorization header.
+        seen_auth = []
+        class _TargetHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args): return
+            def do_GET(self):
+                seen_auth.append(self.headers.get('Authorization'))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"events":{}}')
+
+        target_srv = ThreadingHTTPServer(('127.0.0.1', 0), _TargetHandler)
+        target_port = target_srv.server_address[1]
+        class _RedirHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args): return
+            def do_GET(self):
+                loc = (f'http://127.0.0.1:{target_port}/target'
+                       if self.path == '/cross' else self.path + '-next')
+                self.send_response(302)
+                self.send_header('Location', loc)
+                self.end_headers()
+        redir_srv = ThreadingHTTPServer(('127.0.0.1', 0), _RedirHandler)
+        redir_port = redir_srv.server_address[1]
+
+        # AUD-02: Gzip bomb & truncated gzip rejected.
+        bomb = gzip.compress(b'A' * (2 * 1024 * 1024))
+        class _GzipHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args): return
+            def do_GET(self):
+                body = bomb if self.path == '/bomb' else bomb[:40]
+                self.send_response(200)
+                self.send_header('Content-Encoding', 'gzip')
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+        gzip_srv = ThreadingHTTPServer(('127.0.0.1', 0), _GzipHandler)
+        gzip_port = gzip_srv.server_address[1]
+
+        # AUD-05 & AUD-07: Non-loopback requires token; non-ASCII Authorization gets 401.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with self.assertRaises(ValueError):
+                remote_agent.make_server(root, host='0.0.0.0', port=0, token='')
+            with self.assertRaises(ValueError):
+                remote_agent.make_server(root, host='0.0.0.0', port=0, token='   ')
+            srv_allow = remote_agent.make_server(root, host='127.0.0.1', port=0, token='', allow_unauthenticated=True)
+            srv_allow.server_close()
+            with self.assertRaises(ValueError):
+                remote_agent.make_server(root, host='127.0.0.1', port=0, token='中文令牌')
+            auth_srv = remote_agent.make_server(root, host='127.0.0.1', port=0, token='ascii-tok')
+            auth_port = auth_srv.server_address[1]
+
+            threads = [
+                threading.Thread(target=s.serve_forever, daemon=True)
+                for s in (target_srv, redir_srv, gzip_srv, auth_srv)
+            ]
+            for th in threads:
+                th.start()
+            try:
+                with self.assertRaises(remote.RemoteError):
+                    remote.fetch_http({'url': f'http://127.0.0.1:{redir_port}/cross'}, token='secret')
+                with self.assertRaises(remote.RemoteError):
+                    remote.fetch_http({'url': f'http://127.0.0.1:{redir_port}/same'}, token='secret')
+                self.assertEqual(seen_auth, [])
+
+                # Transport policy: public HTTP+token rejected; private/Tailscale requires opt-in.
+                with self.assertRaises(remote.RemoteError):
+                    remote.validate_http_config({'url': 'http://example.com/v1/usage', 'token': 'tok'})
+                with self.assertRaises(remote.RemoteError):
+                    remote.validate_http_config({'url': 'http://100.64.1.2:8765/v1/usage', 'token': 'tok'})
+                cfg_priv = remote.validate_http_config({
+                    'url': 'http://100.64.1.2:8765/v1/usage', 'token': 'tok', 'allow_insecure_http': True
+                })
+                self.assertTrue(cfg_priv['allow_insecure_http'])
+                # Userinfo rejected.
+                with self.assertRaises(remote.RemoteError):
+                    remote.validate_http_config({'url': 'https://user:pass@example.com/v1/usage'})
+                # Non-ASCII token rejected on client config.
+                with self.assertRaises(remote.RemoteError):
+                    remote.validate_http_config({'url': 'https://example.com/v1/usage', 'token': '中文'})
+
+                # Non-ASCII Authorization header yields 401 without crashing server.
+                import http.client
+                conn = http.client.HTTPConnection('127.0.0.1', auth_port, timeout=5)
+                try:
+                    conn.putrequest('GET', '/v1/health')
+                    conn.putheader('Authorization', 'Bearer \xe4\xb8\xad\xe6\x96\x87'.encode('latin-1'))
+                    conn.endheaders()
+                    resp = conn.getresponse()
+                    self.assertEqual(resp.status, 401)
+                    resp.read()
+                finally:
+                    conn.close()
+
+                # Gzip bomb & truncated gzip.
+                with patch.object(remote, 'MAX_DECOMPRESSED_BYTES', 256 * 1024):
+                    with self.assertRaises(remote.RemoteError):
+                        remote.fetch_http({'url': f'http://127.0.0.1:{gzip_port}/bomb'})
+                with self.assertRaises(remote.RemoteError):
+                    remote.fetch_http({'url': f'http://127.0.0.1:{gzip_port}/trunc'})
+
+                # AUD-08 & CDX-01 & CDX-12: migration, origin binding, detail redaction.
+                with patch.dict(os.environ, {'TOKENBAR_SECRET_BACKEND': 'file'}):
+                    db_path = root / 'legacy.sqlite'
+                    raw_db = sqlite3.connect(db_path)
+                    c.ensure_remote_schema(raw_db)
+                    raw_db.execute(
+                        "insert into remote_sources(id,name,kind,config,enabled,auto_sync,last_sync,last_error,created_at,sort_order)"
+                        " values('s1','旧来源','http',?,1,1,0,'',1,0)",
+                        (json.dumps({'url': f'http://127.0.0.1:{auth_port}/v1/usage?key=secretq', 'token': 'ascii-tok'}),),
+                    )
+                    raw_db.execute(
+                        "insert into remote_sources(id,name,kind,config,enabled,auto_sync,last_sync,last_error,created_at,sort_order)"
+                        " values('s2','SSH机','ssh',?,1,1,0,'',2,1)",
+                        (json.dumps({'target': 'dev@host', 'port': 22, 'python': 'python3', 'identity': '/secret/id_ed25519'}),),
+                    )
+                    raw_db.commit()
+                    raw_db.close()
+
+                    db = remote.open_db(db_path)
+                    try:
+                        cfg_after = db.execute("select config from remote_sources where id='s1'").fetchone()[0]
+                        self.assertNotIn('ascii-tok', cfg_after)
+                        listed = {item['id']: item for item in c.list_remote_sources(db)}
+                        self.assertTrue(listed['s1']['has_token'])
+                        self.assertNotIn('secretq', listed['s1']['endpoint'])
+                        self.assertEqual(listed['s2']['identity'], '')
+                        self.assertIn('secretq', remote.get_source_detail(db, 's1')['endpoint'])
+                        self.assertEqual(remote.get_source_detail(db, 's2')['identity'], '/secret/id_ed25519')
+                        # Origin change blocks reusing saved token in both test & update.
+                        with self.assertRaises(remote.RemoteError):
+                            remote.test_source(db, {
+                                'kind': 'http', 'source_id': 's1',
+                                'url': f'http://127.0.0.1:{target_port}/v1/usage', 'keep_token': True,
+                            })
+                        with self.assertRaises(remote.RemoteError):
+                            remote.update_source(db, 's1', {
+                                'url': f'http://127.0.0.1:{target_port}/v1/usage', 'keep_token': True,
+                            })
+                    finally:
+                        db.close()
+
+                # AUD-10: snapshot & config size limits + non-regular file + event count limit.
+                big_file = root / 'big.json'
+                big_file.write_bytes(b'{}')
+                with patch.object(remote, 'MAX_SNAPSHOT_BYTES', 1):
+                    with self.assertRaises(remote.RemoteError):
+                        remote._read_json_arg(str(big_file), max_bytes=1)
+                with self.assertRaises(remote.RemoteError):
+                    remote._read_json_arg(str(root), max_bytes=1024)
+                with patch.object(remote, 'MAX_EVENTS', 1):
+                    with self.assertRaises(remote.RemoteError):
+                        remote.parse_events({'events': {'a': [1700000000, 's', 'm', 1, 1, 0, 0, 'claude'],
+                                                        'b': [1700000001, 's', 'm', 1, 1, 0, 0, 'claude']}})
+
+                # MacKeychainStore uses stdin -X hex (token never in argv).
+                calls = []
+                def _fake_sec(args, input=None, **kwargs):
+                    calls.append((args, input))
+                    out = 'my-tok\n' if 'find-generic-password' in args else ''
+                    return type('R', (), {'returncode': 0, 'stdout': out, 'stderr': ''})()
+                with patch.object(remote.subprocess, 'run', side_effect=_fake_sec):
+                    ks = remote.MacKeychainStore(service='org.tokenbar.test')
+                    ks.set('src1', 'https://example.com:443', 'my-tok')
+                self.assertTrue(calls)
+                self.assertNotIn('my-tok', ' '.join(calls[0][0]))
+                self.assertIn('6d792d746f6b', calls[0][1])
+            finally:
+                for s in (target_srv, redir_srv, gzip_srv, auth_srv):
+                    s.shutdown()
+                    s.server_close()
+
+    def test_batch_b_parity_migration_and_integrity(self):
+        import remote
+        import remote_agent
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / 'home'
+            # 1. AUD-04 + 补充点 A: local collect vs remote_agent parity on shared fixtures.
+            # Codex 6-level deep path + >200B prefix before token_usage_record + duplicate no-response-id + legacy token_count.
+            deep = home / '.codex/multica-sessions/a/b/c/d/e/rollout-00000000-0000-4000-8000-000000000001.jsonl'
+            deep.parent.mkdir(parents=True)
+            pad = 'x' * 240
+            deep.write_text('\n'.join([
+                json.dumps(dict(type='turn_context', payload=dict(turn_id='t1', model='gpt-5.4'))),
+                json.dumps(dict(type='event_msg', timestamp='2026-10-01T09:59:00Z', payload=dict(
+                    type='token_count',
+                    info=dict(total_token_usage=dict(input_tokens=50, output_tokens=10, cached_input_tokens=20))
+                ))),
+                json.dumps(dict(padding=pad, type='token_usage_record', timestamp='2026-10-01T10:00:00Z', payload=dict(
+                    thread_id='th1', turn_id='t1', model='gpt-5.4',
+                    usage=dict(input_tokens=100, output_tokens=20, cached_input_tokens=10)
+                ))),
+                json.dumps(dict(padding=pad, type='token_usage_record', timestamp='2026-10-01T10:00:00Z', payload=dict(
+                    thread_id='th1', turn_id='t1', model='gpt-5.4',
+                    usage=dict(input_tokens=80, output_tokens=15, cached_input_tokens=5)
+                ))),
+            ]) + '\n', encoding='utf-8')
+            # Claude assistant + synthetic + user
+            cf = home / '.claude/projects/p/s1.jsonl'
+            cf.parent.mkdir(parents=True)
+            cf.write_text('\n'.join([
+                json.dumps(dict(type='user', timestamp='2026-10-01T10:01:00Z', sessionId='s1',
+                                message=dict(id='u1', model='claude-sonnet-4-6', usage=dict(input_tokens=99, output_tokens=99)))),
+                json.dumps(dict(type='assistant', timestamp='2026-10-01T10:01:01Z', sessionId='s1',
+                                message=dict(id='syn1', model='<synthetic>', usage=dict(input_tokens=500, output_tokens=500)))),
+                json.dumps(dict(type='assistant', timestamp='2026-10-01T10:01:02Z', sessionId='s1',
+                                message=dict(id='m1', model='claude-sonnet-4-6', usage=dict(input_tokens=30, output_tokens=10)))),
+            ]) + '\n', encoding='utf-8')
+            # AGY full transcript preferred over chunk.
+            agy_log = home / '.gemini/antigravity/brain/b1/.system_generated/logs'
+            (agy_log / 'chunks/transcript_full').mkdir(parents=True)
+            (agy_log / 'transcript_full.jsonl').write_text(json.dumps(dict(
+                type='PLANNER_RESPONSE', created_at='2026-10-01T10:02:00Z',
+                step_index=1, model='gemini-3-flash', input_tokens=40, output_tokens=5, cache_read_tokens=2
+            )) + '\n', encoding='utf-8')
+            (agy_log / 'chunks/transcript_full/c1.jsonl').write_text(json.dumps(dict(
+                type='PLANNER_RESPONSE', created_at='2026-10-01T10:02:00Z',
+                step_index=2, model='gemini-3-flash', input_tokens=999, output_tokens=999
+            )) + '\n', encoding='utf-8')
+
+            exported = remote_agent.export(home)
+            self.assertTrue(exported['complete'])
+            self.assertEqual(exported['warnings'], [])
+            cache = root / 'cache'
+            cache.mkdir()
+            db_path = cache / 'usage.sqlite'
+            # Pre-seed CDX-13 historical synthetic row in tail.
+            with closing(sqlite3.connect(db_path)) as db, db:
+                db.execute('create table tail(id primary key,t,app,model,sid,i,o,r,w)')
+                db.execute("insert into tail values('old-syn',1700000000,'claude','<synthetic>','s',99,99,0,0)")
+            with patch.multiple(c, HOME=home, ROOT=cache, CC=home / 'no-cc.db', OC=home / 'no-oc.db', warnings=set()):
+                with redirect_stdout(StringIO()) as out:
+                    c.main(c.ZoneInfo('UTC'), True)
+            snap = json.loads(out.getvalue())
+            local_totals = (
+                sum(r[5] for r in snap['rows']),
+                sum(r[6] for r in snap['rows']),
+                sum(r[7] for r in snap['rows']),
+                sum(r[8] for r in snap['rows']),
+            )
+            remote_totals = tuple(sum(v[idx] for v in exported['events'].values()) for idx in (3, 4, 5, 6))
+            self.assertEqual(local_totals, remote_totals)
+            self.assertEqual(len(exported['events']), 5)
+            with closing(sqlite3.connect(db_path)) as db:
+                self.assertIsNone(db.execute("select 1 from tail where id='old-syn'").fetchone())
+
+            # 2. AUD-06: Legacy GCP migration isolates bad rows and retries on read failure.
+            gcp_db_path = root / 'gcp.sqlite'
+            with closing(sqlite3.connect(gcp_db_path)) as db, db:
+                db.execute('create table gcp_cache(id integer primary key, signature text, data text)')
+                db.execute('create table gcp_remote(id primary key,t,sid,model,i,o,r,w,app)')
+                good1 = c.digest('claude:s1:g1')
+                good2 = c.digest('claude:s1:g2')
+                db.execute('insert into gcp_cache values(1,?,?)', ('sig', json.dumps({
+                    good1: [1700000000, c.digest('s1'), 'claude-sonnet-4-6', 10, 5, 0, 0],
+                    'short': [1, 2],
+                    'badnum': [1700000000, 's', 'm', 'oops', 0, 0, 0],
+                    'badts': [999999999999, 's', 'm', 1, 1, 0, 0],
+                    good2: [1700000005, c.digest('s1'), 'claude-sonnet-4-6', 7, 3, 0, 0],
+                })))
+                c.ensure_remote_schema(db)
+                wset = set()
+                class _FailRemoteDB:
+                    def __init__(self, inner):
+                        self._inner = inner
+                    def execute(self, sql, *args, **kwargs):
+                        if 'from gcp_remote' in sql:
+                            raise sqlite3.OperationalError('locked')
+                        return self._inner.execute(sql, *args, **kwargs)
+                    def executemany(self, *args, **kwargs):
+                        return self._inner.executemany(*args, **kwargs)
+                    def __enter__(self):
+                        self._inner.__enter__()
+                        return self
+                    def __exit__(self, *args):
+                        return self._inner.__exit__(*args)
+                c.migrate_legacy_gcp(_FailRemoteDB(db), warnings_set=wset)
+                self.assertIn('旧 GCP 快照迁移失败', wset)
+                self.assertIn('旧 GCP 迁移跳过异常记录', wset)
+                self.assertIsNone(db.execute("select value from meta where key='legacy_gcp_migrated'").fetchone())
+                wset2 = set()
+                c.migrate_legacy_gcp(db, warnings_set=wset2)
+                self.assertEqual(db.execute("select value from meta where key='legacy_gcp_migrated'").fetchone(), ('1',))
+                self.assertEqual(db.execute("select count(*) from remote_events where source_id='legacy-gcp'").fetchone()[0], 2)
+                rows_gcp = c.remote_rows(db, [], c.ZoneInfo('UTC'))
+                self.assertEqual(sum(r[5] for r in rows_gcp), 17)
+
+            # 3. AUD-09, AUD-16, CDX-02, CDX-06, CDX-14, SSH port=0 update compat.
+            with patch.dict(os.environ, {'TOKENBAR_SECRET_BACKEND': 'file'}):
+                rdb = remote.open_db(root / 'remote.sqlite')
+                try:
+                    ssh_src = remote.add_source(rdb, {'name': 'SSH默认端口', 'kind': 'ssh', 'target': 'dev@host', 'port': ''})
+                    self.assertEqual(ssh_src['port'], 0)
+                    ssh_upd = remote.update_source(rdb, ssh_src['id'], {'name': 'SSH改名'})
+                    self.assertEqual(ssh_upd['name'], 'SSH改名')
+
+                    http_src = remote.add_source(rdb, {'name': 'HTTP源', 'kind': 'http', 'url': 'https://example.com/v1/usage'})
+                    with self.assertRaises(remote.RemoteError):
+                        remote.import_snapshot(rdb, {'events': []}, source_id=http_src['id'])
+                    with self.assertRaises(remote.RemoteError):
+                        remote.parse_events({'schema': 'tokenbar.remote.v99', 'events': {}})
+                    with self.assertRaises(remote.RemoteError):
+                        remote.parse_events({'events': [{'timestamp': 1700000000, 'agent': 'claude', 'model': 'm', 'input': 1}]})
+                    with self.assertRaises(remote.RemoteError):
+                        remote.parse_events({'events': [{'id': 'big', 'timestamp': 1700000000, 'agent': 'claude', 'model': 'm', 'input': 10 ** 12}]})
+
+                    ev_a = {'id': 'e1', 'timestamp': 1700000000, 'agent': 'claude', 'model': 'm', 'input': 5}
+                    ev_b = {'id': 'e2', 'timestamp': 1700000001, 'agent': 'claude', 'model': 'm', 'input': 6}
+                    imp1 = remote.import_snapshot(rdb, {'events': [ev_a, ev_b]}, name='顺序A')
+                    imp2 = remote.import_snapshot(rdb, {'events': [ev_b, ev_a]}, source_id=imp1['source']['id'])
+                    self.assertEqual(imp2['total'], 2)
+                    sids = [r[0] for r in rdb.execute('select sid from remote_events where source_id=?', (imp1['source']['id'],)).fetchall()]
+                    self.assertEqual(sids, ['', ''])
+
+                    # CDX-02: deleting source during fetch must not leave orphan events.
+                    def _delete_during_fetch(*args, **kwargs):
+                        remote.delete_source(rdb, http_src['id'])
+                        return {'schema': 'tokenbar.remote.v1', 'events': {'k1': [1700000000, 's', 'm', 5, 1, 0, 0, 'claude']}}
+                    with patch.object(remote, 'fetch_source', side_effect=_delete_during_fetch):
+                        remote.sync_sources(rdb, source_id=http_src['id'])
+                    self.assertEqual(rdb.execute('select count(*) from remote_events where source_id=?', (http_src['id'],)).fetchone()[0], 0)
+
+                    # CDX-14: partial export warning preserves data but sets last_error and excludes from synced.
+                    http2 = remote.add_source(rdb, {'name': 'HTTP2', 'kind': 'http', 'url': 'https://example.com/v1/usage'})
+                    partial_payload = {
+                        'schema': 'tokenbar.remote.v1',
+                        'complete': False,
+                        'warnings': ['opencode'],
+                        'counts': {'opencode_invalid': 1},
+                        'events': {'k2': [1700000000, 's', 'm', 4, 2, 0, 0, 'claude']},
+                    }
+                    with patch.object(remote, 'fetch_source', return_value=partial_payload):
+                        res = remote.sync_sources(rdb, source_id=http2['id'])
+                    self.assertEqual(res['synced'], [])
+                    self.assertIn(http2['id'], res['errors'])
+                    row_after = rdb.execute('select last_sync, last_error from remote_sources where id=?', (http2['id'],)).fetchone()
+                    self.assertEqual(row_after[0], 0)
+                    self.assertIn('opencode', row_after[1])
+                    self.assertEqual(rdb.execute('select count(*) from remote_events where source_id=?', (http2['id'],)).fetchone()[0], 1)
+
+                    # CDX-02: config update during fetch drops stale response.
+                    def _update_during_fetch(*args, **kwargs):
+                        remote.update_source(rdb, http2['id'], {'name': 'HTTP2改名'})
+                        return {'schema': 'tokenbar.remote.v1', 'events': {'k3': [1700000000, 's', 'm', 9, 9, 0, 0, 'claude']}}
+                    with patch.object(remote, 'fetch_source', side_effect=_update_during_fetch):
+                        remote.sync_sources(rdb, source_id=http2['id'])
+                    self.assertIsNone(rdb.execute("select 1 from remote_events where source_id=? and id=?", (http2['id'], c.digest('k3'))).fetchone())
+                finally:
+                    rdb.close()
+
+    def test_batch_c_sync_state_machine(self):
+        import remote
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {'TOKENBAR_SECRET_BACKEND': 'file'}):
+            db = remote.open_db(Path(tmp) / 'sync.sqlite')
+            try:
+                # CDX-03: failed attempt sets last_attempt and backs off due_only retries.
+                s_fail = remote.add_source(db, {'name': '故障源', 'kind': 'http', 'url': 'https://example.com/a', 'auto_sync': True})
+                with patch.object(remote, 'fetch_source', side_effect=remote.RemoteError('timeout')) as fetch_mock:
+                    r1 = remote.sync_sources(db, due_only=True, min_interval=300)
+                    self.assertEqual(r1['attempted'], 1)
+                    self.assertEqual(r1['synced'], [])
+                    self.assertIn(s_fail['id'], r1['errors'])
+                    row = db.execute('select last_sync, last_attempt, last_error from remote_sources where id=?', (s_fail['id'],)).fetchone()
+                    self.assertEqual(row[0], 0)
+                    self.assertGreater(row[1], 0)
+                    self.assertEqual(row[2], 'timeout')
+                    r2 = remote.sync_sources(db, due_only=True, min_interval=300)
+                    self.assertEqual(r2['attempted'], 0)
+                    self.assertEqual(r2['skipped'], 1)
+                    self.assertEqual(fetch_mock.call_count, 1)
+                    # Manual single-source sync bypasses backoff.
+                    r3 = remote.sync_sources(db, source_id=s_fail['id'])
+                    self.assertEqual(r3['attempted'], 1)
+                    self.assertEqual(fetch_mock.call_count, 2)
+
+                # CDX-04: manual sync-all includes enabled auto_sync=False; skips disabled; disabled single-source rejected.
+                s_manual = remote.add_source(db, {'name': '手动源', 'kind': 'http', 'url': 'https://example.com/b', 'auto_sync': False})
+                s_off = remote.add_source(db, {'name': '停用源', 'kind': 'http', 'url': 'https://example.com/c', 'enabled': False})
+                ok_payload = {'schema': 'tokenbar.remote.v1', 'events': {}}
+                with patch.object(remote, 'fetch_source', return_value=ok_payload):
+                    r_due = remote.sync_sources(db, due_only=True, min_interval=300)
+                    self.assertEqual(r_due['attempted'], 0)
+                    r_all = remote.sync_sources(db, due_only=False)
+                    self.assertEqual(r_all['attempted'], 2)
+                    self.assertEqual(set(r_all['synced']), {s_fail['id'], s_manual['id']})
+                    self.assertEqual(r_all['skipped'], 1)
+                with self.assertRaises(remote.RemoteError):
+                    remote.sync_sources(db, source_id=s_off['id'])
+                # No enabled online sources yields attempted == 0.
+                remote.update_source(db, s_fail['id'], {'enabled': False})
+                remote.update_source(db, s_manual['id'], {'enabled': False})
+                r_none = remote.sync_sources(db, due_only=False)
+                self.assertEqual(r_none['attempted'], 0)
+                self.assertEqual(r_none['skipped'], 3)
+            finally:
+                db.close()
 
     def test_prices(self):
         prices = {'demo': [1,2,3,4], 'zero': [0]*4}

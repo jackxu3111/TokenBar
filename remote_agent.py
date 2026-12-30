@@ -23,9 +23,323 @@ from urllib.parse import parse_qs, urlparse
 
 SCHEMA = 'tokenbar.remote.v1'
 MODEL_RE = re.compile(r'^[\w./:@+\-]{1,140}$')
-MAX_COUNT = 2 ** 50
+TOKEN_RE = re.compile(r'^[\x21-\x7e]{1,512}$')
+UUID_RE = re.compile(r'([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})$')
+LINE_MARKERS = {
+    'claude': (b'"usage"', b'\\u0075'),
+    'codebuddy': (b'"usage"', b'\\u0075'),
+    'workbuddy': (b'"usage"', b'\\u0075'),
+    'agy': (b'PLANNER_RESPONSE', b'\\u0050'),
+    'copilot': (b'session.usage_record', b'\\u0073'),
+    'gemini': (b'"tokens"', b'\\u0074'),
+    'codex': (b'session_meta', b'turn_context', b'token_usage_record', b'token_count', b'\\u00'),
+}
+MAX_COUNT = 10 ** 12
 MAX_TIME = 4102444800
 CACHE_TTL = 15.0
+
+
+def _is_loopback_bind(host):
+    return (host or '').strip().lower() in ('127.0.0.1', 'localhost', '::1')
+
+
+def normalize(model):
+    name = (model or 'unknown').lower().split('/')[-1]
+    return re.sub(r'[-:]free$|@\d+k$', '', name)
+
+
+def should_parse_jsonl_line(app, raw_line):
+    stripped = raw_line.strip()
+    if not stripped:
+        return False
+    if not (stripped.startswith(b'{') and stripped.endswith(b'}')):
+        return True
+    markers = LINE_MARKERS.get(app)
+    if not markers:
+        return True
+    return any(m in stripped for m in markers)
+
+
+def _validate_local_abs_path(raw):
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    normalized = text.replace('\\', '/')
+    if normalized.startswith(('//', '/net/', '/Network/')) or not Path(text).is_absolute():
+        return None
+    return Path(text)
+
+
+def _usage_four(u):
+    if not isinstance(u, dict) or 'input_tokens' not in u or 'output_tokens' not in u:
+        raise ValueError('invalid usage object')
+    raw = (
+        u['input_tokens'],
+        u['output_tokens'],
+        u.get('cached_input_tokens', 0) or 0,
+        u.get('cache_write_input_tokens', 0) or 0,
+    )
+    if any(isinstance(v, bool) or not isinstance(v, (int, float)) or v < 0 for v in raw):
+        raise ValueError('invalid usage number')
+    return tuple(int(v) for v in raw)
+
+
+def _to_net_four(raw):
+    return (max(0, raw[0] - raw[2] - raw[3]), raw[1], raw[2], raw[3]), raw[0] < raw[2] + raw[3]
+
+
+def _sig_four(nums):
+    return digest(f'{nums[0]}:{nums[1]}:{nums[2]}:{nums[3]}')
+
+
+def parse_codex_lines(lines, path, file_id, cut_ts, existing_legacy_by_sid=None, normalize_fn=None, inclusive_cut=False):
+    norm = normalize if normalize_fn is None else normalize_fn
+    existing_legacy_by_sid = existing_legacy_by_sid or {}
+    match = UUID_RE.search(path.stem)
+    session_id = match[1] if match else path.stem
+    is_forked = False
+    turn_models = {}
+    current_turn_id = ''
+    last_model = None
+    prev_total = None
+    reset_gen = 0
+    turn_seq = {}
+    bad_count = 0
+    new_events = []
+    legacy_events = []
+    no_resp_counts = {}
+
+    for line_idx, raw_line in enumerate(lines):
+        if not should_parse_jsonl_line('codex', raw_line):
+            continue
+        try:
+            obj = json.loads(raw_line)
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            bad_count += 1
+            continue
+        if not isinstance(obj, dict):
+            bad_count += 1
+            continue
+        kind = obj.get('type')
+        if kind == 'session_meta':
+            pl = obj.get('payload')
+            if isinstance(pl, dict):
+                new_sid = pl.get('id') or pl.get('thread_id')
+                if new_sid and str(new_sid) != session_id:
+                    session_id = str(new_sid)
+                    is_forked = False
+                    turn_models = {}
+                    current_turn_id = ''
+                    last_model = None
+                    prev_total = None
+                    reset_gen = 0
+                    turn_seq = {}
+                if pl.get('forked_from_id'):
+                    is_forked = True
+        elif kind == 'turn_context':
+            pl = obj.get('payload')
+            if isinstance(pl, dict):
+                tid = pl.get('turn_id') or ''
+                m_name = pl.get('model')
+                if tid:
+                    current_turn_id = str(tid)
+                if m_name:
+                    last_model = str(m_name)
+                    if tid:
+                        turn_models[str(tid)] = str(m_name)
+        elif kind == 'token_usage_record':
+            try:
+                p = obj['payload']
+                when = obj['timestamp']
+                ts = stamp(when)
+                sid = str(p.get('thread_id') or p.get('session_id') or session_id)
+                tid = str(p.get('turn_id') or '')
+                model = p.get('model')
+                if not model:
+                    if tid:
+                        if tid in turn_models:
+                            model = turn_models[tid]
+                        else:
+                            model = 'unknown'
+                            bad_count += 1
+                    elif last_model:
+                        model = last_model
+                    else:
+                        model = 'unknown'
+                        bad_count += 1
+                raw_four = _usage_four(p['usage'])
+                nums, overflow = _to_net_four(raw_four)
+                if overflow:
+                    bad_count += 1
+                resp_id = p.get('response_id')
+                if resp_id:
+                    key = str(resp_id)
+                else:
+                    base_k = (sid, str(when))
+                    dup = no_resp_counts.get(base_k, 0)
+                    no_resp_counts[base_k] = dup + 1
+                    key = str(when) if dup == 0 else f'{when}#{dup}'
+                tail_id = digest(f'codex:{sid}:{key}')
+                new_events.append(dict(
+                    tail_id=tail_id, ts=ts, sid=sid, sid_digest=digest(sid),
+                    model=norm(model), nums=nums, tid=tid, sig=_sig_four(nums), idx=line_idx,
+                ))
+            except (KeyError, ValueError, TypeError, AttributeError):
+                bad_count += 1
+        elif kind == 'event_msg':
+            pl = obj.get('payload')
+            if isinstance(pl, dict) and pl.get('type') == 'token_count':
+                info = pl.get('info')
+                if info is None:
+                    continue
+                try:
+                    if not isinstance(info, dict):
+                        raise ValueError('invalid info object')
+                    when = obj['timestamp']
+                    ts = stamp(when)
+                    cur_tot = _usage_four(info['total_token_usage'])
+                    last_four = None
+                    if isinstance(info.get('last_token_usage'), dict):
+                        try:
+                            last_four = _usage_four(info['last_token_usage'])
+                        except (KeyError, ValueError, TypeError, AttributeError):
+                            last_four = None
+                    if prev_total is None:
+                        inherited = is_forked or (
+                            last_four is not None and any(c > l for c, l in zip(cur_tot, last_four))
+                        )
+                        if inherited:
+                            if (last_four is not None and any(last_four)
+                                    and last_four[0] >= last_four[2] + last_four[3]):
+                                delta_raw = last_four
+                            else:
+                                delta_raw = None
+                        else:
+                            delta_raw = cur_tot
+                        prev_total = cur_tot
+                    elif cur_tot == prev_total:
+                        continue
+                    elif any(c < p_val for c, p_val in zip(cur_tot, prev_total)):
+                        reset_gen += 1
+                        if (last_four is not None and any(last_four)
+                                and all(l <= c for l, c in zip(last_four, cur_tot))
+                                and last_four[0] >= last_four[2] + last_four[3]):
+                            delta_raw = last_four
+                        elif not is_forked and cur_tot[0] >= cur_tot[2] + cur_tot[3]:
+                            delta_raw = cur_tot
+                        else:
+                            delta_raw = None
+                            bad_count += 1
+                        prev_total = cur_tot
+                    else:
+                        delta_raw = tuple(c - p_val for c, p_val in zip(cur_tot, prev_total))
+                        prev_total = cur_tot
+                    if delta_raw is None or not any(delta_raw):
+                        continue
+                    nums, overflow = _to_net_four(delta_raw)
+                    if overflow:
+                        bad_count += 1
+                        if (last_four is not None and any(last_four)
+                                and last_four[0] >= last_four[2] + last_four[3]):
+                            nums, _ = _to_net_four(last_four)
+                    last_net_sig = (
+                        _sig_four(_to_net_four(last_four)[0])
+                        if (last_four is not None and any(last_four)) else ''
+                    )
+                    tid = current_turn_id
+                    model = turn_models.get(tid) if tid else last_model
+                    if not model:
+                        if not tid and last_model:
+                            model = last_model
+                        else:
+                            model = 'unknown'
+                            bad_count += 1
+                    seq = turn_seq.get(tid, 0) + 1
+                    turn_seq[tid] = seq
+                    legacy_key = f'legacy:r{reset_gen}:{cur_tot[0]}:{cur_tot[1]}:{cur_tot[2]}:{cur_tot[3]}'
+                    tail_id = digest(f'codex:{session_id}:{legacy_key}')
+                    legacy_events.append(dict(
+                        tail_id=tail_id, ts=ts, sid=session_id, sid_digest=digest(session_id),
+                        model=norm(model), nums=nums, tid=tid, seq=seq,
+                        sig=_sig_four(nums), last_sig=last_net_sig, idx=line_idx,
+                    ))
+                except (KeyError, ValueError, TypeError, AttributeError):
+                    bad_count += 1
+
+    new_by_sid = collections.defaultdict(list)
+    legacy_by_sid = collections.defaultdict(list)
+    for e in new_events:
+        new_by_sid[e['sid_digest']].append(e)
+    for e in legacy_events:
+        legacy_by_sid[e['sid_digest']].append(e)
+
+    tail_rows = []
+    legacy_add = []
+    legacy_del = set()
+
+    def consume_turn(pool_turn, pool_sig, sig):
+        pool_sig[sig] -= 1
+        for k in list(pool_turn):
+            if k[1] == sig and pool_turn[k] > 0:
+                pool_turn[k] -= 1
+                break
+
+    def in_range(ts):
+        if inclusive_cut:
+            return cut_ts == 0 or ts >= cut_ts
+        return ts > cut_ts
+
+    for sid_d in set(new_by_sid) | set(legacy_by_sid):
+        ne = new_by_sid.get(sid_d, [])
+        le = legacy_by_sid.get(sid_d, [])
+        for e in ne:
+            if in_range(e['ts']) and any(e['nums']):
+                tail_rows.append((e['tail_id'], e['ts'], 'codex', e['model'], sid_d, *e['nums']))
+        pool_turn = collections.Counter((e['tid'], e['sig']) for e in ne)
+        pool_sig = collections.Counter(e['sig'] for e in ne)
+        ne_has_tid = any(x['tid'] for x in ne)
+        first_new_idx = min((e['idx'] for e in ne), default=None)
+        for e in le:
+            matched = False
+            if pool_turn[(e['tid'], e['sig'])] > 0:
+                pool_turn[(e['tid'], e['sig'])] -= 1
+                pool_sig[e['sig']] -= 1
+                matched = True
+            elif e['last_sig'] and pool_turn[(e['tid'], e['last_sig'])] > 0:
+                pool_turn[(e['tid'], e['last_sig'])] -= 1
+                pool_sig[e['last_sig']] -= 1
+                matched = True
+            elif (not e['tid'] or not ne_has_tid) and pool_sig[e['sig']] > 0:
+                consume_turn(pool_turn, pool_sig, e['sig'])
+                matched = True
+            elif e['last_sig'] and (not e['tid'] or not ne_has_tid) and pool_sig[e['last_sig']] > 0:
+                consume_turn(pool_turn, pool_sig, e['last_sig'])
+                matched = True
+            if matched:
+                legacy_del.add(e['tail_id'])
+            elif first_new_idx is None or e['idx'] < first_new_idx:
+                if in_range(e['ts']) and any(e['nums']):
+                    tail_rows.append((e['tail_id'], e['ts'], 'codex', e['model'], sid_d, *e['nums']))
+                    legacy_add.append((e['tail_id'], sid_d, file_id, digest(e['tid']) if e['tid'] else '', e['seq'], e['sig']))
+            else:
+                bad_count += 1
+
+        db_pool_turn = collections.Counter((digest(e['tid']) if e['tid'] else '', e['sig']) for e in ne)
+        db_pool_sig = collections.Counter(e['sig'] for e in ne)
+        for old_tid, old_turn_hash, _old_seq, old_sig in existing_legacy_by_sid.get(sid_d, ()):
+            if old_tid in legacy_del:
+                continue
+            if db_pool_turn[(old_turn_hash, old_sig)] > 0:
+                db_pool_turn[(old_turn_hash, old_sig)] -= 1
+                db_pool_sig[old_sig] -= 1
+                legacy_del.add(old_tid)
+            elif not old_turn_hash and db_pool_sig[old_sig] > 0:
+                consume_turn(db_pool_turn, db_pool_sig, old_sig)
+                legacy_del.add(old_tid)
+
+    return tail_rows, legacy_add, sorted(legacy_del), bad_count
 
 
 def digest(value):
@@ -160,9 +474,9 @@ def parse_event(app, x, path):
 
 
 def iter_files(home):
+    seen_paths = set()
     patterns = (
-        ('codex', '.codex/*sessions/*/*/*/*.jsonl'),
-        ('codex', '.codex/*sessions/*.jsonl'),
+        ('codex', '.codex/*sessions/**/*.jsonl'),
         ('claude', '.claude/projects/**/*.jsonl'),
         ('codebuddy', '.codebuddy/projects/**/*.jsonl'),
         ('workbuddy', '.workbuddy-ai/projects/**/*.jsonl'),
@@ -174,12 +488,15 @@ def iter_files(home):
         for path in sorted(home.glob(pattern)):
             if path.is_symlink() or not path.is_file():
                 continue
-            yield app, path
+            key = (app, str(path))
+            if key not in seen_paths:
+                seen_paths.add(key)
+                yield app, path
     agy_roots = [(home, '.gemini/antigravity*/brain/*')]
-    extra_agy = os.environ.get('TOKENBAR_AGY_DIR')
-    if extra_agy and Path(extra_agy).is_absolute():
-        agy_roots.append((Path(extra_agy), '*/brain/*'))
-    seen_paths = set()
+    extra_agy = _validate_local_abs_path(os.environ.get('TOKENBAR_AGY_DIR'))
+    if extra_agy is not None:
+        agy_roots.append((extra_agy, '*/brain/*'))
+    seen_agy = set()
     for root, pattern in agy_roots:
         if not root.exists():
             continue
@@ -190,16 +507,16 @@ def iter_files(home):
             full = log_dir / 'transcript_full.jsonl'
             if full.is_file() and not full.is_symlink():
                 key = str(full)
-                if key not in seen_paths:
-                    seen_paths.add(key)
+                if key not in seen_agy:
+                    seen_agy.add(key)
                     yield 'agy', full
                 continue
             for chunk in sorted(log_dir.glob('chunks/transcript_full/*.jsonl')):
                 if chunk.is_symlink() or not chunk.is_file():
                     continue
                 key = str(chunk)
-                if key not in seen_paths:
-                    seen_paths.add(key)
+                if key not in seen_agy:
+                    seen_agy.add(key)
                     yield 'agy', chunk
 
 
@@ -229,7 +546,7 @@ def export(home, since=0):
             raise ValueError('timestamp out of range')
         if cutoff and t < cutoff:
             return
-        model_name = (model or 'unknown').strip()
+        model_name = normalize(model)
         if not MODEL_RE.fullmatch(model_name):
             raise ValueError('invalid model')
         nums = [
@@ -249,44 +566,74 @@ def export(home, since=0):
     for app, path in iter_files(home):
         counts[app + '_files'] += 1
         try:
-            with path.open('rb') as stream:
-                if app == 'grokbuild':
-                    data = json.load(stream)
-                    sid = data['sessionId']
-                    for turn in data.get('turns') or []:
-                        for model, u in (turn.get('modelUsage') or {}).items():
-                            read = int(u.get('cachedReadTokens', 0) or 0)
-                            record(
-                                app,
-                                turn['endedAt'],
-                                sid,
-                                str(turn['turnNumber']) + str(model),
-                                model,
-                                max(0, int(u['inputTokens'] or 0) - read),
-                                int(u['outputTokens'] or 0),
-                                read,
-                                int(u.get('cacheCreationTokens', 0) or 0),
-                            )
+            raw_bytes = path.read_bytes()
+            if app == 'grokbuild':
+                data = json.loads(raw_bytes)
+                sid = data['sessionId']
+                for turn in data.get('turns') or []:
+                    for model, u in (turn.get('modelUsage') or {}).items():
+                        read = int(u.get('cachedReadTokens', 0) or 0)
+                        record(
+                            app,
+                            turn['endedAt'],
+                            sid,
+                            str(turn['turnNumber']) + str(model),
+                            model,
+                            max(0, int(u['inputTokens'] or 0) - read),
+                            int(u['outputTokens'] or 0),
+                            read,
+                            int(u.get('cacheCreationTokens', 0) or 0),
+                        )
+            else:
+                raw_lines = raw_bytes.splitlines(keepends=True)
+                if raw_lines and not raw_lines[-1].endswith((b'\n', b'\r')):
+                    if raw_lines[-1].strip():
+                        try:
+                            json.loads(raw_lines[-1])
+                        except (json.JSONDecodeError, UnicodeDecodeError):
+                            raw_lines.pop()
+                if app == 'codex':
+                    tail_rows, _, _, bad_count = parse_codex_lines(
+                        raw_lines,
+                        path,
+                        digest(str(path)),
+                        cutoff,
+                        existing_legacy_by_sid=None,
+                        normalize_fn=normalize,
+                        inclusive_cut=True,
+                    )
+                    counts['codex_invalid'] += bad_count
+                    for tail_id, ts, row_app, model_name, sid_digest, i, o, r, w in tail_rows:
+                        if ts <= 0 or ts >= MAX_TIME:
+                            counts['codex_invalid'] += 1
+                            continue
+                        if not MODEL_RE.fullmatch(model_name):
+                            counts['codex_invalid'] += 1
+                            continue
+                        try:
+                            nums = [valid_int(i), valid_int(o), valid_int(r), valid_int(w)]
+                        except ValueError:
+                            counts['codex_invalid'] += 1
+                            continue
+                        if not any(nums):
+                            continue
+                        counts['codex_fragments'] += 1
+                        row = [ts, sid_digest, model_name, nums[0], nums[1], nums[2], nums[3], row_app]
+                        if tail_id not in records or ts >= records[tail_id][0]:
+                            records[tail_id] = row
                 else:
-                    for line in stream:
-                        if app == 'codex' and b'token_usage_record' not in line[:180]:
-                            continue
-                        if app == 'claude' and b'"usage"' not in line:
-                            continue
-                        if app == 'agy' and b'PLANNER_RESPONSE' not in line:
-                            continue
-                        if app == 'copilot' and b'session.usage_record' not in line:
-                            continue
-                        if app == 'gemini' and b'"tokens"' not in line:
+                    for line in raw_lines:
+                        if not should_parse_jsonl_line(app, line):
                             continue
                         try:
                             payload = json.loads(line)
+                            if not isinstance(payload, dict):
+                                counts[app + '_invalid'] += 1
+                                continue
                             item = parse_event(app, payload, path)
                             if item:
                                 record(app, *item)
-                        except json.JSONDecodeError:
-                            continue
-                        except (KeyError, ValueError, TypeError, AttributeError):
+                        except (json.JSONDecodeError, UnicodeDecodeError, KeyError, ValueError, TypeError, AttributeError):
                             counts[app + '_invalid'] += 1
         except (OSError, ValueError, KeyError, TypeError):
             counts[app + '_invalid'] += 1
@@ -327,10 +674,17 @@ def export(home, since=0):
             counts['opencode_invalid'] += 1
 
     counts['events'] = len(records)
+    export_warnings = sorted(
+        k[:-len('_invalid')]
+        for k, v in counts.items()
+        if k.endswith('_invalid') and v > 0
+    )
     return {
         'schema': SCHEMA,
         'generated_at': int(time.time()),
         'counts': dict(counts),
+        'warnings': export_warnings,
+        'complete': len(export_warnings) == 0,
         'events': records,
     }
 
@@ -346,6 +700,8 @@ def _filter_payload(payload, since):
         'schema': payload['schema'],
         'generated_at': payload['generated_at'],
         'counts': counts,
+        'warnings': list(payload.get('warnings') or []),
+        'complete': bool(payload.get('complete', True)),
         'events': filtered,
     }
 
@@ -368,9 +724,16 @@ class _ExportCache:
         return _filter_payload(snapshot, since)
 
 
-def make_server(home, host='127.0.0.1', port=8765, token=''):
+def make_server(home, host='127.0.0.1', port=8765, token='', allow_unauthenticated=False):
     cache = _ExportCache(home)
     expected_token = (token or '').strip()
+    if expected_token and not TOKEN_RE.fullmatch(expected_token):
+        raise ValueError('TOKENBAR_TOKEN 仅支持 1-512 位可见 ASCII 字符且不能包含空白')
+    if not expected_token and not _is_loopback_bind(host) and not allow_unauthenticated:
+        raise ValueError(
+            '非回环地址监听必须设置 TOKENBAR_TOKEN / --token（如需显式跳过鉴权请附加 --allow-unauthenticated）'
+        )
+    expected_token_bytes = expected_token.encode('utf-8') if expected_token else b''
 
     class Handler(BaseHTTPRequestHandler):
         server_version = 'TokenBarRemote/1.0'
@@ -394,13 +757,17 @@ def make_server(home, host='127.0.0.1', port=8765, token=''):
             self.wfile.write(body)
 
         def _authorized(self):
-            if not expected_token:
+            if not expected_token_bytes:
                 return True
             header = (self.headers.get('Authorization') or '').strip()
             if not header.lower().startswith('bearer '):
                 return False
             supplied = header[7:].strip()
-            return hmac.compare_digest(supplied, expected_token)
+            try:
+                supplied_bytes = supplied.encode('utf-8')
+            except UnicodeEncodeError:
+                return False
+            return hmac.compare_digest(supplied_bytes, expected_token_bytes)
 
         def do_GET(self):
             if not self._authorized():
@@ -451,23 +818,38 @@ def main(argv=None):
     parser.add_argument('--serve', action='store_true', help='Run a read-only HTTP server')
     parser.add_argument('--host', default='127.0.0.1', help='Bind host for --serve (default: 127.0.0.1)')
     parser.add_argument('--port', type=int, default=8765, help='Bind port for --serve (default: 8765)')
-    parser.add_argument('--token', default=None, help='Bearer token for --serve (or "auto" to generate)')
+    parser.add_argument('--token', default=None, help='Bearer token for --serve (prefer TOKENBAR_TOKEN env; or "auto")')
+    parser.add_argument(
+        '--allow-unauthenticated',
+        action='store_true',
+        help='Allow binding to a non-loopback address without a Bearer token (unsafe)',
+    )
     args = parser.parse_args(argv)
 
     home = Path(args.home).expanduser() if args.home else _default_home()
 
     if args.serve:
+        if args.token is not None and args.token != 'auto' and args.token.strip():
+            print(
+                'Warning: passing --token on the command line exposes it in process lists; prefer TOKENBAR_TOKEN env.',
+                file=sys.stderr,
+                flush=True,
+            )
         token = args.token if args.token is not None else os.environ.get('TOKENBAR_TOKEN', '')
         if token == 'auto':
             token = secrets.token_urlsafe(24)
             print('TOKENBAR_TOKEN=' + token, file=sys.stderr, flush=True)
-        if not token and args.host not in ('127.0.0.1', 'localhost', '::1'):
-            print(
-                'Warning: listening on non-loopback address without --token / TOKENBAR_TOKEN.',
-                file=sys.stderr,
-                flush=True,
+        try:
+            server = make_server(
+                home,
+                host=args.host,
+                port=args.port,
+                token=token,
+                allow_unauthenticated=args.allow_unauthenticated,
             )
-        server = make_server(home, host=args.host, port=args.port, token=token)
+        except ValueError as exc:
+            print('Error: ' + str(exc), file=sys.stderr, flush=True)
+            return 2
         actual_host, actual_port = server.server_address[:2]
         print(
             f'TokenBar remote agent serving http://{actual_host}:{actual_port}/v1/usage',

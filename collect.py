@@ -14,6 +14,7 @@ import re
 import sqlite3
 import sys
 import time
+import urllib.parse
 from zoneinfo import ZoneInfo
 
 HOME = Path.home()
@@ -26,36 +27,44 @@ if sys.platform == 'win32' and not OC.exists():
 warnings = set()
 PARSER_VERSIONS = {
     'codex': 2,
-    'claude': 2,
+    'claude': 3,
     'codebuddy': 2,
     'workbuddy': 2,
     'copilot': 2,
     'gemini': 2,
-    'agy': 2,
+    'agy': 3,
     'grokbuild': 2,
 }
-UUID_RE = re.compile(r'([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})$')
-LINE_MARKERS = {
-    'claude': (b'"usage"', b'\\u0075'),
-    'codebuddy': (b'"usage"', b'\\u0075'),
-    'workbuddy': (b'"usage"', b'\\u0075'),
-    'agy': (b'PLANNER_RESPONSE', b'\\u0050'),
-    'copilot': (b'session.usage_record', b'\\u0073'),
-    'gemini': (b'"tokens"', b'\\u0074'),
-    'codex': (b'session_meta', b'turn_context', b'token_usage_record', b'token_count', b'\\u00'),
-}
+MAX_SAFE_INT = (1 << 62) - 1
+MAX_EVENT_COUNT = 10 ** 12
+MAX_EVENT_TIME = 4102444800
+
+
+def _clamp_int(value):
+    num = int(value or 0)
+    if num < 0:
+        return 0
+    return MAX_SAFE_INT if num > MAX_SAFE_INT else num
+
+
+def _load_remote_agent():
+    loaded = sys.modules.get('remote_agent')
+    if loaded is not None and hasattr(loaded, 'parse_codex_lines'):
+        return loaded
+    path = Path(__file__).resolve().with_name('remote_agent.py')
+    spec = importlib.util.spec_from_file_location('tokenbar_remote_agent', path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+_AGENT = _load_remote_agent()
+UUID_RE = _AGENT.UUID_RE
+LINE_MARKERS = _AGENT.LINE_MARKERS
 
 
 def _should_parse_jsonl_line(app, raw_line):
-    stripped = raw_line.strip()
-    if not stripped:
-        return False
-    if not (stripped.startswith(b'{') and stripped.endswith(b'}')):
-        return True
-    markers = LINE_MARKERS.get(app)
-    if not markers:
-        return True
-    return any(m in stripped for m in markers)
+    return _AGENT.should_parse_jsonl_line(app, raw_line)
 
 
 def readonly(path):
@@ -162,34 +171,7 @@ def history(observe=None, warnings_set=None):
 
 
 def event(app, x, path):
-    kind = x.get('type')
-    when = x.get('timestamp')
-    if app == 'gemini' and x.get('tokens'):
-        u = x['tokens']
-        read = u.get('cached',0)
-        return when,path.stem,x['id'],x.get('model'),max(0,u['input']-read),u['output']+u.get('thoughts',0),read,0
-    if app == 'codex' and kind == 'token_usage_record':
-        p = x['payload']
-        u = p['usage']
-        read = u.get('cached_input_tokens', 0)
-        write = u.get('cache_write_input_tokens', 0)
-        return when, p['thread_id'], p.get('response_id') or when, p['model'], max(0,u['input_tokens']-read-write), u['output_tokens'], read, write
-    if app == 'agy' and kind == 'PLANNER_RESPONSE' and x.get('created_at'):
-        return x['created_at'], path.parents[4 if path.parent.name=='transcript_full' else 2].name, x['step_index'], x.get('model'), x.get('input_tokens'), x.get('output_tokens'), x.get('cache_read_tokens'), 0
-    if app in ('claude','codebuddy','workbuddy'):
-        msg = x.get('message') or {}
-        if not isinstance(msg,dict) or not msg.get('usage'):
-            return
-        u = msg['usage']
-        meta = x.get('providerData') or {}
-        read = u.get('cache_read_input_tokens',0)
-        write = u.get('cache_creation_input_tokens',0)
-        key = msg.get('id') or (str(meta.get('messageId'))+':'+str(meta.get('stepSeq')) if meta.get('messageId') else x.get('id',when))
-        return when,x.get('sessionId',path.stem),key,msg.get('model') or meta.get('model'),max(0,u.get('input_tokens',0)-(read+write if app!='claude' else 0)),u.get('output_tokens'),read,write
-    if app == 'copilot' and kind == 'session.usage_record':
-        u = x['data']['usage']
-        read,write = u.get('cacheReadTokens',0),u.get('cacheWriteTokens',0)
-        return when,u['accounting']['sourceSessionId'],x['id'],u['model'],max(0,u['inputTokens']-read-write),u['outputTokens'],read,write
+    return _AGENT.parse_event(app, x, path)
 
 
 _UNSET = object()
@@ -255,8 +237,17 @@ def files(extra_agy=_UNSET):
         roots.append((extra, '*/brain/*'))
     for root, pattern in roots:
         for folder in root.glob(pattern):
+            if folder.is_symlink():
+                continue
             log = folder/'.system_generated/logs'
-            for path in [log/'transcript_full.jsonl', *log.glob('chunks/transcript_full/*.jsonl')]:
+            full = log/'transcript_full.jsonl'
+            if full.is_file() and not full.is_symlink():
+                key = ('agy', str(full))
+                if key not in seen_paths:
+                    seen_paths.add(key)
+                    yield 'agy', full
+                continue
+            for path in sorted(log.glob('chunks/transcript_full/*.jsonl')):
                 if path.is_symlink() or not path.is_file():
                     continue
                 key = ('agy', str(path))
@@ -266,266 +257,22 @@ def files(extra_agy=_UNSET):
 
 
 def _usage_four(u):
-    if not isinstance(u, dict) or 'input_tokens' not in u or 'output_tokens' not in u:
-        raise ValueError('invalid usage object')
-    raw = (
-        u['input_tokens'],
-        u['output_tokens'],
-        u.get('cached_input_tokens', 0) or 0,
-        u.get('cache_write_input_tokens', 0) or 0,
-    )
-    if any(isinstance(v, bool) or not isinstance(v, (int, float)) or v < 0 for v in raw):
-        raise ValueError('invalid usage number')
-    return tuple(int(v) for v in raw)
+    return _AGENT._usage_four(u)
 
 
 def _to_net_four(raw):
-    return (max(0, raw[0] - raw[2] - raw[3]), raw[1], raw[2], raw[3]), raw[0] < raw[2] + raw[3]
+    return _AGENT._to_net_four(raw)
 
 
 def _sig_four(nums):
-    return digest(f'{nums[0]}:{nums[1]}:{nums[2]}:{nums[3]}')
+    return _AGENT._sig_four(nums)
 
 
 def parse_codex_file(lines, path, file_id, cut_ts, existing_legacy_by_sid):
-    match = UUID_RE.search(path.stem)
-    session_id = match[1] if match else path.stem
-    is_forked = False
-    turn_models = {}
-    current_turn_id = ''
-    last_model = None
-    prev_total = None
-    reset_gen = 0
-    turn_seq = {}
-    bad_count = 0
-    new_events = []
-    legacy_events = []
-    no_resp_counts = {}
-
-    for line_idx, raw_line in enumerate(lines):
-        if not _should_parse_jsonl_line('codex', raw_line):
-            continue
-        try:
-            obj = json.loads(raw_line)
-        except (json.JSONDecodeError, UnicodeDecodeError):
-            bad_count += 1
-            continue
-        if not isinstance(obj, dict):
-            bad_count += 1
-            continue
-        kind = obj.get('type')
-        if kind == 'session_meta':
-            pl = obj.get('payload')
-            if isinstance(pl, dict):
-                new_sid = pl.get('id') or pl.get('thread_id')
-                if new_sid and str(new_sid) != session_id:
-                    session_id = str(new_sid)
-                    is_forked = False
-                    turn_models = {}
-                    current_turn_id = ''
-                    last_model = None
-                    prev_total = None
-                    reset_gen = 0
-                    turn_seq = {}
-                if pl.get('forked_from_id'):
-                    is_forked = True
-        elif kind == 'turn_context':
-            pl = obj.get('payload')
-            if isinstance(pl, dict):
-                tid = pl.get('turn_id') or ''
-                m_name = pl.get('model')
-                if tid:
-                    current_turn_id = str(tid)
-                if m_name:
-                    last_model = str(m_name)
-                    if tid:
-                        turn_models[str(tid)] = str(m_name)
-        elif kind == 'token_usage_record':
-            try:
-                p = obj['payload']
-                when = obj['timestamp']
-                ts = stamp(when)
-                sid = str(p.get('thread_id') or p.get('session_id') or session_id)
-                tid = str(p.get('turn_id') or '')
-                model = p.get('model')
-                if not model:
-                    if tid:
-                        if tid in turn_models:
-                            model = turn_models[tid]
-                        else:
-                            model = 'unknown'
-                            bad_count += 1
-                    elif last_model:
-                        model = last_model
-                    else:
-                        model = 'unknown'
-                        bad_count += 1
-                raw_four = _usage_four(p['usage'])
-                nums, overflow = _to_net_four(raw_four)
-                if overflow:
-                    bad_count += 1
-                resp_id = p.get('response_id')
-                if resp_id:
-                    key = str(resp_id)
-                else:
-                    base_k = (sid, str(when))
-                    dup = no_resp_counts.get(base_k, 0)
-                    no_resp_counts[base_k] = dup + 1
-                    key = str(when) if dup == 0 else f'{when}#{dup}'
-                tail_id = digest(f'codex:{sid}:{key}')
-                new_events.append(dict(
-                    tail_id=tail_id, ts=ts, sid=sid, sid_digest=digest(sid),
-                    model=normalize(model), nums=nums, tid=tid, sig=_sig_four(nums), idx=line_idx,
-                ))
-            except (KeyError, ValueError, TypeError, AttributeError):
-                bad_count += 1
-        elif kind == 'event_msg':
-            pl = obj.get('payload')
-            if isinstance(pl, dict) and pl.get('type') == 'token_count':
-                info = pl.get('info')
-                if info is None:
-                    continue
-                try:
-                    if not isinstance(info, dict):
-                        raise ValueError('invalid info object')
-                    when = obj['timestamp']
-                    ts = stamp(when)
-                    cur_tot = _usage_four(info['total_token_usage'])
-                    last_four = None
-                    if isinstance(info.get('last_token_usage'), dict):
-                        try:
-                            last_four = _usage_four(info['last_token_usage'])
-                        except (KeyError, ValueError, TypeError, AttributeError):
-                            last_four = None
-                    if prev_total is None:
-                        inherited = is_forked or (
-                            last_four is not None and any(c > l for c, l in zip(cur_tot, last_four))
-                        )
-                        if inherited:
-                            if (last_four is not None and any(last_four)
-                                    and last_four[0] >= last_four[2] + last_four[3]):
-                                delta_raw = last_four
-                            else:
-                                delta_raw = None
-                        else:
-                            delta_raw = cur_tot
-                        prev_total = cur_tot
-                    elif cur_tot == prev_total:
-                        continue
-                    elif any(c < p_val for c, p_val in zip(cur_tot, prev_total)):
-                        reset_gen += 1
-                        if (last_four is not None and any(last_four)
-                                and all(l <= c for l, c in zip(last_four, cur_tot))
-                                and last_four[0] >= last_four[2] + last_four[3]):
-                            delta_raw = last_four
-                        elif not is_forked and cur_tot[0] >= cur_tot[2] + cur_tot[3]:
-                            delta_raw = cur_tot
-                        else:
-                            delta_raw = None
-                            bad_count += 1
-                        prev_total = cur_tot
-                    else:
-                        delta_raw = tuple(c - p_val for c, p_val in zip(cur_tot, prev_total))
-                        prev_total = cur_tot
-                    if delta_raw is None or not any(delta_raw):
-                        continue
-                    nums, overflow = _to_net_four(delta_raw)
-                    if overflow:
-                        bad_count += 1
-                        if (last_four is not None and any(last_four)
-                                and last_four[0] >= last_four[2] + last_four[3]):
-                            nums, _ = _to_net_four(last_four)
-                    last_net_sig = (
-                        _sig_four(_to_net_four(last_four)[0])
-                        if (last_four is not None and any(last_four)) else ''
-                    )
-                    tid = current_turn_id
-                    model = turn_models.get(tid) if tid else last_model
-                    if not model:
-                        if not tid and last_model:
-                            model = last_model
-                        else:
-                            model = 'unknown'
-                            bad_count += 1
-                    seq = turn_seq.get(tid, 0) + 1
-                    turn_seq[tid] = seq
-                    legacy_key = f'legacy:r{reset_gen}:{cur_tot[0]}:{cur_tot[1]}:{cur_tot[2]}:{cur_tot[3]}'
-                    tail_id = digest(f'codex:{session_id}:{legacy_key}')
-                    legacy_events.append(dict(
-                        tail_id=tail_id, ts=ts, sid=session_id, sid_digest=digest(session_id),
-                        model=normalize(model), nums=nums, tid=tid, seq=seq,
-                        sig=_sig_four(nums), last_sig=last_net_sig, idx=line_idx,
-                    ))
-                except (KeyError, ValueError, TypeError, AttributeError):
-                    bad_count += 1
-
-    new_by_sid = defaultdict(list)
-    legacy_by_sid = defaultdict(list)
-    for e in new_events:
-        new_by_sid[e['sid_digest']].append(e)
-    for e in legacy_events:
-        legacy_by_sid[e['sid_digest']].append(e)
-
-    tail_rows = []
-    legacy_add = []
-    legacy_del = set()
-
-    def consume_turn(pool_turn, pool_sig, sig):
-        pool_sig[sig] -= 1
-        for k in list(pool_turn):
-            if k[1] == sig and pool_turn[k] > 0:
-                pool_turn[k] -= 1
-                break
-
-    for sid_d in set(new_by_sid) | set(legacy_by_sid):
-        ne = new_by_sid.get(sid_d, [])
-        le = legacy_by_sid.get(sid_d, [])
-        for e in ne:
-            if e['ts'] > cut_ts and any(e['nums']):
-                tail_rows.append((e['tail_id'], e['ts'], 'codex', e['model'], sid_d, *e['nums']))
-        pool_turn = Counter((e['tid'], e['sig']) for e in ne)
-        pool_sig = Counter(e['sig'] for e in ne)
-        ne_has_tid = any(x['tid'] for x in ne)
-        first_new_idx = min((e['idx'] for e in ne), default=None)
-        for e in le:
-            matched = False
-            if pool_turn[(e['tid'], e['sig'])] > 0:
-                pool_turn[(e['tid'], e['sig'])] -= 1
-                pool_sig[e['sig']] -= 1
-                matched = True
-            elif e['last_sig'] and pool_turn[(e['tid'], e['last_sig'])] > 0:
-                pool_turn[(e['tid'], e['last_sig'])] -= 1
-                pool_sig[e['last_sig']] -= 1
-                matched = True
-            elif (not e['tid'] or not ne_has_tid) and pool_sig[e['sig']] > 0:
-                consume_turn(pool_turn, pool_sig, e['sig'])
-                matched = True
-            elif e['last_sig'] and (not e['tid'] or not ne_has_tid) and pool_sig[e['last_sig']] > 0:
-                consume_turn(pool_turn, pool_sig, e['last_sig'])
-                matched = True
-            if matched:
-                legacy_del.add(e['tail_id'])
-            elif first_new_idx is None or e['idx'] < first_new_idx:
-                if e['ts'] > cut_ts and any(e['nums']):
-                    tail_rows.append((e['tail_id'], e['ts'], 'codex', e['model'], sid_d, *e['nums']))
-                    legacy_add.append((e['tail_id'], sid_d, file_id, digest(e['tid']) if e['tid'] else '', e['seq'], e['sig']))
-            else:
-                bad_count += 1
-
-        db_pool_turn = Counter((digest(e['tid']) if e['tid'] else '', e['sig']) for e in ne)
-        db_pool_sig = Counter(e['sig'] for e in ne)
-        for old_tid, old_turn_hash, _old_seq, old_sig in existing_legacy_by_sid.get(sid_d, ()):
-            if old_tid in legacy_del:
-                continue
-            if db_pool_turn[(old_turn_hash, old_sig)] > 0:
-                db_pool_turn[(old_turn_hash, old_sig)] -= 1
-                db_pool_sig[old_sig] -= 1
-                legacy_del.add(old_tid)
-            elif not old_turn_hash and db_pool_sig[old_sig] > 0:
-                consume_turn(db_pool_turn, db_pool_sig, old_sig)
-                legacy_del.add(old_tid)
-
-    return tail_rows, legacy_add, sorted(legacy_del), bad_count
+    return _AGENT.parse_codex_lines(
+        lines, path, file_id, cut_ts, existing_legacy_by_sid=existing_legacy_by_sid,
+        normalize_fn=normalize, inclusive_cut=False,
+    )
 
 
 def _has_table(db, name):
@@ -675,6 +422,7 @@ def scan(db, cut, pending, extra_agy=_UNSET, warnings_set=None):
 
 
 def ensure_remote_schema(db):
+    db.execute('pragma foreign_keys = on')
     db.executescript("""
         create table if not exists remote_sources(
             id text primary key,
@@ -684,9 +432,11 @@ def ensure_remote_schema(db):
             enabled integer not null default 1,
             auto_sync integer not null default 1,
             last_sync integer not null default 0,
+            last_attempt integer not null default 0,
             last_error text not null default '',
             created_at integer not null default 0,
-            sort_order integer not null default 0
+            sort_order integer not null default 0,
+            config_version integer not null default 1
         );
         create table if not exists remote_events(
             source_id text not null,
@@ -699,11 +449,40 @@ def ensure_remote_schema(db):
             r integer not null,
             w integer not null,
             app text not null,
-            primary key(source_id, id)
+            primary key(source_id, id),
+            foreign key(source_id) references remote_sources(id) on delete cascade
         );
         create index if not exists idx_remote_events_source on remote_events(source_id);
         create table if not exists meta(key text primary key, value text not null);
     """)
+    cols = {row[1] for row in db.execute('pragma table_info(remote_sources)').fetchall()}
+    if 'config_version' not in cols:
+        db.execute('alter table remote_sources add column config_version integer not null default 1')
+    if 'last_attempt' not in cols:
+        db.execute('alter table remote_sources add column last_attempt integer not null default 0')
+    with db:
+        db.execute('delete from remote_events where source_id not in (select id from remote_sources)')
+
+
+def _valid_legacy_row(t, sid, model, i, o, r, w, app):
+    if any(isinstance(v, bool) for v in (t, i, o, r, w)):
+        return None
+    ts = int(t)
+    if not (0 < ts < MAX_EVENT_TIME):
+        return None
+    nums = []
+    for raw in (i, o, r, w):
+        val = int(raw)
+        if not (0 <= val < MAX_EVENT_COUNT):
+            return None
+        nums.append(val)
+    if not any(nums):
+        return None
+    app_str = str(app or '').strip().lower()
+    if not app_str:
+        return None
+    sid_str = '' if sid is None else str(sid)
+    return (ts, sid_str, normalize(str(model or 'unknown')), *nums, app_str)
 
 
 def migrate_legacy_gcp(db, warnings_set=None):
@@ -713,43 +492,72 @@ def migrate_legacy_gcp(db, warnings_set=None):
         return
     tables = {name for name, in db.execute("select name from sqlite_master where type='table'")}
     merged = {}
+    read_failed = False
+    bad_rows = 0
     if 'gcp_cache' in tables:
         try:
             cached = db.execute('select data from gcp_cache where id=1').fetchone()
             if cached and cached[0]:
                 data = json.loads(cached[0])
-                if isinstance(data, dict):
+                if not isinstance(data, dict):
+                    read_failed = True
+                    warn.add('旧 GCP 缓存迁移失败')
+                else:
                     for key, vals in data.items():
-                        if isinstance(vals, list) and len(vals) >= 7:
+                        if not isinstance(vals, list) or len(vals) < 7:
+                            bad_rows += 1
+                            continue
+                        try:
                             t, sid, model, i, o, r, w = vals[:7]
                             app = vals[7] if len(vals) > 7 and isinstance(vals[7], str) else 'claude'
-                            merged[key] = (int(t), str(sid), normalize(str(model)), int(i), int(o), int(r), int(w), app)
+                            cand = _valid_legacy_row(t, sid, model, i, o, r, w, app)
+                            if cand is None:
+                                bad_rows += 1
+                                continue
+                            if key not in merged or cand[0] >= merged[key][0]:
+                                merged[key] = cand
+                        except (ValueError, TypeError):
+                            bad_rows += 1
         except (sqlite3.Error, ValueError, TypeError):
+            read_failed = True
             warn.add('旧 GCP 缓存迁移失败')
     if 'gcp_remote' in tables:
         try:
             for key, t, sid, model, i, o, r, w, app in db.execute('select id,t,sid,model,i,o,r,w,app from gcp_remote'):
-                cand = (int(t), str(sid), normalize(str(model)), int(i), int(o), int(r), int(w), str(app))
-                if key not in merged or cand[0] >= merged[key][0]:
-                    merged[key] = cand
+                try:
+                    cand = _valid_legacy_row(t, sid, model, i, o, r, w, app)
+                    if cand is None:
+                        bad_rows += 1
+                        continue
+                    if key not in merged or cand[0] >= merged[key][0]:
+                        merged[key] = cand
+                except (ValueError, TypeError):
+                    bad_rows += 1
         except (sqlite3.Error, ValueError, TypeError):
+            read_failed = True
             warn.add('旧 GCP 快照迁移失败')
+    if bad_rows:
+        warn.add('旧 GCP 迁移跳过异常记录')
     now = int(time.time())
     with db:
         if merged:
             db.execute(
                 """insert or ignore into remote_sources
-                   (id,name,kind,config,enabled,auto_sync,last_sync,last_error,created_at,sort_order)
-                   values(?,?,?,?,?,?,?,?,?,?)""",
+                   (id,name,kind,config,enabled,auto_sync,last_sync,last_error,created_at,sort_order,config_version)
+                   values(?,?,?,?,?,?,?,?,?,?,1)""",
                 ('legacy-gcp', 'GCP 历史', 'snapshot', '{}', 1, 0, now, '', now, 0),
             )
             db.executemany(
-                """insert or ignore into remote_events
-                   (source_id,id,t,sid,model,i,o,r,w,app)
-                   values(?,?,?,?,?,?,?,?,?,?)""",
+                """insert into remote_events(source_id,id,t,sid,model,i,o,r,w,app)
+                   values(?,?,?,?,?,?,?,?,?,?)
+                   on conflict(source_id,id) do update set
+                     t=excluded.t, sid=excluded.sid, model=excluded.model,
+                     i=excluded.i, o=excluded.o, r=excluded.r, w=excluded.w, app=excluded.app
+                   where excluded.t >= remote_events.t""",
                 [('legacy-gcp', key, *vals) for key, vals in merged.items()],
             )
-        db.execute("insert or replace into meta values('legacy_gcp_migrated','1')")
+        if not read_failed:
+            db.execute("insert or replace into meta values('legacy_gcp_migrated','1')")
 
 
 def list_remote_sources(db):
@@ -770,8 +578,22 @@ def list_remote_sources(db):
         except ValueError:
             cfg = {}
         endpoint = cfg.get('url', '') if kind == 'http' else cfg.get('target', '') if kind == 'ssh' else ''
+        if kind == 'http' and endpoint:
+            try:
+                parsed = urllib.parse.urlparse(str(endpoint))
+                if parsed.scheme in ('http', 'https') and parsed.hostname:
+                    host = parsed.hostname.lower()
+                    host_fmt = f'[{host}]' if ':' in host else host
+                    port_part = f':{parsed.port}' if parsed.port is not None else ''
+                    endpoint = f'{parsed.scheme}://{host_fmt}{port_part}{parsed.path}'
+                else:
+                    endpoint = ''
+            except ValueError:
+                endpoint = ''
         port = cfg.get('port', 22)
-        if not isinstance(port, int) or isinstance(port, bool) or not (1 <= port <= 65535):
+        if port in (None, ''):
+            port = 0
+        elif not isinstance(port, int) or isinstance(port, bool) or not (0 <= port <= 65535):
             port = 22
         result.append({
             'id': sid,
@@ -783,10 +605,11 @@ def list_remote_sources(db):
             'last_error': last_error or '',
             'records': int(records or 0),
             'endpoint': str(endpoint or ''),
-            'has_token': bool(cfg.get('token')),
+            'has_token': bool(cfg.get('has_token') or cfg.get('token')),
+            'allow_insecure_http': bool(cfg.get('allow_insecure_http')),
             'port': port,
             'python': str(cfg.get('python') or 'python3'),
-            'identity': str(cfg.get('identity') or ''),
+            'identity': '',
         })
     return result
 
@@ -812,11 +635,11 @@ def remote_rows(db, seen, zone=None):
         day = dt.datetime.fromtimestamp(t, zone).date().isoformat()
         group = (day, app, model, sid, source_id)
         counts = grouped.setdefault(group, [0] * 5)
-        counts[0] += 1
-        counts[1] += int(i)
-        counts[2] += int(o)
-        counts[3] += int(r)
-        counts[4] += int(w)
+        counts[0] = _clamp_int(counts[0] + 1)
+        counts[1] = _clamp_int(counts[1] + int(i))
+        counts[2] = _clamp_int(counts[2] + int(o))
+        counts[3] = _clamp_int(counts[3] + int(r))
+        counts[4] = _clamp_int(counts[4] + int(w))
     return [[day, app, model, sid, *counts, source_id]
             for (day, app, model, sid, source_id), counts in grouped.items()]
 
@@ -966,7 +789,7 @@ def group_days(rows, zone):
         day = when if isinstance(when,str) else dt.datetime.fromtimestamp(when,zone).date().isoformat()
         counts = grouped.setdefault((day,app,model,sid),[0]*5)
         for i,n in enumerate(nums):
-            counts[i] += n
+            counts[i] = _clamp_int(counts[i] + int(n or 0))
     return [[*key,*values] for key,values in grouped.items()]
 
 
@@ -1019,6 +842,11 @@ def snapshot(db, zone, labels):
         );""")
     ensure_remote_schema(db)
     migrate_legacy_gcp(db, warnings_set=run_warnings)
+    synth_row = db.execute("select value from meta where key='claude_synthetic_cleaned'").fetchone()
+    if not (synth_row and synth_row[0] == '1'):
+        with db:
+            db.execute("delete from tail where app='claude' and model='<synthetic>'")
+            db.execute("insert or replace into meta values('claude_synthetic_cleaned','1')")
     if not labels and db.execute("select 1 from sqlite_master where type='table' and name='project_labels'").fetchone():
         with db:
             db.execute('delete from project_labels')
@@ -1078,14 +906,28 @@ def snapshot(db, zone, labels):
                 db.executemany('delete from tail where id=?', ((k,) for k in b['legacy_del']))
                 db.executemany('delete from codex_legacy where tail_id=?', ((k,) for k in b['legacy_del']))
             if b['tail']:
-                db.executemany('insert or replace into tail values(?,?,?,?,?,?,?,?,?)', b['tail'])
+                db.executemany(
+                    """insert into tail(id,t,app,model,sid,i,o,r,w) values(?,?,?,?,?,?,?,?,?)
+                       on conflict(id) do update set
+                         t=excluded.t, app=excluded.app, model=excluded.model, sid=excluded.sid,
+                         i=excluded.i, o=excluded.o, r=excluded.r, w=excluded.w
+                       where excluded.t >= tail.t""",
+                    b['tail'],
+                )
             if b['legacy_add']:
                 db.executemany('insert or replace into codex_legacy values(?,?,?,?,?,?)', b['legacy_add'])
             db.execute('insert or replace into scan_state values(?,?,?,?,?,?,?,?,?,?)', b['state_row'])
             if b['scanned_row']:
                 db.executemany('insert or replace into scanned values(?,?)', [b['scanned_row']])
         if pending['tail']:
-            db.executemany('insert or replace into tail values(?,?,?,?,?,?,?,?,?)', pending['tail'])
+            db.executemany(
+                """insert into tail(id,t,app,model,sid,i,o,r,w) values(?,?,?,?,?,?,?,?,?)
+                   on conflict(id) do update set
+                     t=excluded.t, app=excluded.app, model=excluded.model, sid=excluded.sid,
+                     i=excluded.i, o=excluded.o, r=excluded.r, w=excluded.w
+                   where excluded.t >= tail.t""",
+                pending['tail'],
+            )
         if pending['scanned']:
             db.executemany('insert or replace into scanned values(?,?)', pending['scanned'])
         for app, limit in cut.items():
