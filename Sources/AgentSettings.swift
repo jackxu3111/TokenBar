@@ -6,6 +6,7 @@ struct AgentSettings: View {
 
     @State private var choosingZone = false
     @State private var managingRemotes = false
+    @State private var showingTools = false
 
     var body: some View {
         Group {
@@ -15,6 +16,8 @@ struct AgentSettings: View {
                 ZonePicker(store: store, showing: $choosingZone)
             } else if managingRemotes {
                 RemoteSettings(store: store, showing: $managingRemotes)
+            } else if showingTools {
+                ToolDirectory(snapshot: store.snapshot, showing: $showingTools)
             } else {
                 settings
             }
@@ -112,6 +115,8 @@ struct AgentSettings: View {
             }.padding(12).glassInset()
             HStack {
                 Text("统计智能体").font(.headline)
+                Button("工具目录", systemImage: "list.bullet.rectangle") { showingTools = true }
+                    .buttonStyle(.borderless).controlSize(.small)
                 Spacer()
                 Picker("统计模式", selection: Binding(
                     get: { store.automaticAgents },
@@ -157,6 +162,50 @@ struct AgentSettings: View {
                         }.buttonStyle(.plain).accessibilityAddTraits(active ? .isSelected : [])
                     }
                 }
+            }
+        }
+    }
+}
+
+struct ToolDirectory: View {
+    let snapshot: Snapshot
+    @Binding var showing: Bool
+    @State private var query = ""
+
+    var body: some View {
+        let tools = snapshot.tools.filter {
+            query.isEmpty || $0.name.localizedCaseInsensitiveContains(query)
+                || $0.command.localizedCaseInsensitiveContains(query)
+        }
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Button("返回设置", systemImage: "chevron.left") { showing = false }.controlSize(.small)
+                Text("工具目录").font(.headline)
+                Spacer()
+                TextField("搜索工具或命令", text: $query).frame(width: 185)
+            }
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 9) {
+                    if !tools.isEmpty {
+                        Text("命令检测 · \(tools.filter(\.found).count) / \(tools.count) 项").font(.headline)
+                    } else {
+                        Text("没有匹配的工具").foregroundStyle(.secondary)
+                    }
+                    ForEach(tools, id: \.name) { tool in
+                        HStack {
+                            Image(systemName: tool.found ? "checkmark.circle.fill" : "minus.circle")
+                                .foregroundStyle(tool.found ? Color.ink : .secondary)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(tool.name).fontWeight(.medium)
+                                Text(tool.command).font(.caption.monospaced()).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Text(tool.found ? "已找到命令" : "未找到命令")
+                            Text(tool.status).frame(width: 145, alignment: .trailing)
+                        }.font(.callout).padding(.vertical, 3)
+                        Divider()
+                    }
+                }.padding(12).glassInset()
             }
         }
     }

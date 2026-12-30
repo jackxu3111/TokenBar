@@ -230,12 +230,18 @@ struct RemoteSource: Decodable, Sendable, Identifiable, Hashable {
     }
 }
 
+struct AgentTool: Decodable, Sendable {
+    let name, command, status: String
+    let found: Bool
+}
+
 struct Snapshot: Decodable, Sendable {
     let rows: [Entry]
     let prices: [String:[Double]]
     let warnings: [String]
     let aliases: [String:String]
     let detected: Set<String>
+    var tools: [AgentTool] = []
     var projects: [String: ProjectInfo] = [:]
     var canonicalModels: [String: String] = [:]
     var sources: [RemoteSource] = []
@@ -263,7 +269,9 @@ struct Snapshot: Decodable, Sendable {
 }
 
 extension Snapshot {
-    private enum CodingKeys: CodingKey { case rows, prices, warnings, aliases, detected, projects, canonicalModels, sources, today }
+    private enum CodingKeys: CodingKey {
+        case rows, prices, warnings, aliases, detected, tools, projects, canonicalModels, sources, today
+    }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -272,6 +280,7 @@ extension Snapshot {
         warnings = try c.decode([String].self, forKey: .warnings)
         aliases = try c.decode([String: String].self, forKey: .aliases)
         detected = try c.decode(Set<String>.self, forKey: .detected)
+        tools = try c.decodeIfPresent([AgentTool].self, forKey: .tools) ?? []
         let labels = try c.decodeIfPresent([String: ProjectInfo].self, forKey: .projects) ?? [:]
         projects = labels.filter { !normalizeProjectID($0.key).isEmpty }
         canonicalModels = try c.decodeIfPresent([String: String].self, forKey: .canonicalModels) ?? [:]

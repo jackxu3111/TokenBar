@@ -42,13 +42,13 @@ subprocess.run(['dotnet',str(compiler),'-nologo','-nostdlib+','-noconfig','-targ
     '-optimize+','-deterministic+','-utf8output','-win32icon:Assets/TokenBar.ico','-win32manifest:Windows/app.manifest',
     '-out:'+str(out/'TokenBar.exe'),*['-r:'+str(refs/(a+'.dll')) for a in assemblies],
     *map(str,sorted(Path('Windows').glob('*.cs')))],check=True)
-for f in ('collect.py','projects.py','remote.py','remote_agent.py','builtin_prices.json','README.md','LICENSE','NOTICE.md'):
+for f in ('collect.py','projects.py','remote.py','remote_agent.py','agent_catalog.py','builtin_prices.json','README.md','LICENSE','NOTICE.md'):
     shutil.copy(f,out)
 docs_out = out/'docs'
 docs_out.mkdir(exist_ok=True)
 shutil.copy('docs/remote-servers.md', docs_out)
 # The embeddable runtime isolates module search paths. Keep sibling imports inside runtime.
-for f in ('collect.py','projects.py','remote.py','remote_agent.py','builtin_prices.json'):
+for f in ('collect.py','projects.py','remote.py','remote_agent.py','agent_catalog.py','builtin_prices.json'):
     shutil.copy(f,out/'runtime')
 icons = out/'Icons'
 icons.mkdir()

@@ -1227,6 +1227,16 @@ class ProjectTest(unittest.TestCase):
         for secret in ('private-text', 'session-private', 'req-2', str(self.work)):
             self.assertNotIn(secret, json.dumps([snap, payload]))
 
+    def test_agent_catalog(self):
+        cli = self.write('.local/bin/devin', '#!/bin/sh\nexit 1')
+        cli.chmod(0o755)
+        with patch.object(c.sys, 'platform', 'darwin'):
+            snap = self.run_collect()
+            self.assertEqual(len(snap['tools']), 47)
+            self.assertTrue(next(x['found'] for x in snap['tools'] if x['name'] == 'Devin'))
+            self.assertEqual(snap['rows'], [])
+            self.assertEqual(snap['detected'], [])
+
     def test_cross_agent_git_and_privacy(self):
         repo = self.work / 'Repo'
         url = 'https://user:private-credential@github.com/Owner/Repo.git?secret#frag'
@@ -1545,7 +1555,7 @@ class ProjectTest(unittest.TestCase):
         self.chat('sid',[('m', self.work/'演示')])
         bundle = self.home/'app'
         bundle.mkdir()
-        for name in ('collect.py','projects.py','remote.py','remote_agent.py','builtin_prices.json'):
+        for name in ('collect.py','projects.py','remote.py','remote_agent.py','agent_catalog.py','builtin_prices.json'):
             shutil.copy(Path(c.__file__).with_name(name),bundle/name)
         def run(*args):
             data = subprocess.check_output([sys.executable,'-IB',str(bundle/'collect.py'),*args],cwd='/tmp')

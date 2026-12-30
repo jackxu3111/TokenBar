@@ -152,6 +152,41 @@ namespace TokenBar
             PublishStatus();
             Save(); Render();
         }
+        void ToolDirectory()
+        {
+            TextAt(canvas, "工具目录", 20, 61, 160, 15, Ink, true);
+            var search = Put(canvas, new TextBox { Padding = new Thickness(6), ToolTip = "搜索工具或命令" },
+                             302, 55, 238, 31);
+            var list = Scroll(19, 99, 526, 527);
+            void UpdateList()
+            {
+                list.Children.Clear();
+                string query = search.Text.Trim();
+                bool Matches(string name) => name.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0;
+                var matches = data.tools.Where(t => Matches(t.name) || Matches(t.command)).ToArray();
+                if (matches.Length == 0)
+                {
+                    if (list.Children.Count == 0) list.Children.Add(new TextBlock { Text = "没有匹配的工具", Foreground = Muted });
+                    return;
+                }
+                list.Children.Add(new TextBlock {
+                    Text = $"命令检测 · {matches.Count(t => t.found)} / {matches.Length} 项",
+                    FontWeight = FontWeights.Bold, Margin = new Thickness(0, 10, 0, 7)
+                });
+                foreach (var tool in matches)
+                {
+                    var row = new Canvas { Height = 47 };
+                    TextAt(row, tool.name, 0, 3, 205, 13, Ink, true);
+                    TextAt(row, tool.command, 0, 23, 205, 11, Muted);
+                    TextAt(row, tool.found ? "已找到命令" : "未找到命令", 216, 12, 100, 12, tool.found ? Blue : Muted);
+                    TextAt(row, tool.status, 322, 12, 175, 12, Ink, false, TextAlignment.Right);
+                    list.Children.Add(row);
+                }
+            }
+            search.TextChanged += (s, e) => UpdateList();
+            UpdateList();
+        }
+
         void SettingsPage()
         {
             var p = canvas;
@@ -193,6 +228,7 @@ namespace TokenBar
             var available = Available();
             var keys = prefs.order.Where(k => available.Contains(k) || prefs.selected.Contains(k)).ToArray();
             TextAt(p, "统计智能体", 20, 309, 128, 15, Ink, true);
+            Chip(p, "工具目录   ›", 123, 306, 117, () => { page = "tools"; Render(); });
             Segments(p, 337, 306, 209, new[] { "自动识别", "手动选择" }, prefs.manual ? 1 : 0, i =>
                 SelectAgents(i == 0 ? null : prefs.selected.Count > 0 ? prefs.selected.ToArray() : available));
             TextAt(p, prefs.manual ? "仅统计勾选的智能体，取消勾选保留原记录。" : "自动纳入新发现的日志和历史记录。点击智能体可切换到手动选择。", 20, 338, 523, 12, Muted);

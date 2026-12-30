@@ -210,8 +210,15 @@ namespace TokenBar
         }
     }
 
+    public sealed class AgentTool
+    {
+        public string name, command, status;
+        public bool found;
+    }
+
     public sealed class Snapshot
     {
+        public AgentTool[] tools { get; set; } = new AgentTool[0];
         public string[] detected { get; set; }
         public string clock { get; set; }
         public string today { get; set; }

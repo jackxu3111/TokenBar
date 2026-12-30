@@ -281,7 +281,7 @@ import SwiftUI
         let previewSnap = Snapshot(rows: multiRows, prices: snapshot.prices, warnings: [], aliases: snapshot.aliases, detected: snapshot.detected, sources: mockSources)
         let panels = ["compact", "dashboard", "dark", "prices", "settings", "subset",
                       "projects", "projects-cost", "project-focus", "project-long", "project-unknown",
-                      "projects-pinned", "project-manager", "remote", "remotes", "cache", "report"]
+                      "projects-pinned", "project-manager", "remote", "remotes", "cache", "tools", "report"]
         for file in panels {
             let dark = file == "dark", pricing = file == "prices"
             store.snapshot = (file == "remote" || file == "remotes") ? previewSnap : snapshot
@@ -342,7 +342,9 @@ import SwiftUI
             precondition(store.panelHeight == (file == "compact" ? 427 : 686))
             // Offscreen rendering can capture AgentSettings before its onAppear navigation runs.
             let preview = Group {
-                if file == "remotes" {
+                if file == "tools" {
+                    ToolDirectory(snapshot: snapshot, showing: .constant(true)).padding(.horizontal, 18).padding(.vertical, 58)
+                } else if file == "remotes" {
                     RemoteSettings(store: store, showing: .constant(true)).padding(.horizontal, 18).padding(.vertical, 58)
                 } else {
                     Panel(store: store)

@@ -153,16 +153,18 @@ namespace TokenBar
             }
             else
             {
-                string backLabel = (page == "zone" || page == "projects" || page == "remotes") ? "返回设置" : page == "remote-edit" ? "返回列表" : "完成";
+                bool backToSettings = page == "zone" || page == "projects" || page == "remotes" || page == "tools";
+                string backLabel = backToSettings ? "返回设置" : page == "remote-edit" ? "返回列表" : "完成";
                 Chip(p, backLabel, 463, 14, 82, () =>
                 {
                     if (page == "remote-edit" && editBusy) return;
-                    if (page == "zone" || page == "projects" || page == "remotes") { page = "settings"; editingProjectId = null; }
+                    if (backToSettings) { page = "settings"; editingProjectId = null; }
                     else if (page == "remote-edit") page = "remotes";
                     else page = "main";
                     Render();
                 }, true);
                 if (page == "settings") SettingsPage();
+                if (page == "tools") ToolDirectory();
                 if (page == "zone") ZonePage();
                 if (page == "remotes") RemotePage();
                 if (page == "remote-edit") RemoteEditPage();

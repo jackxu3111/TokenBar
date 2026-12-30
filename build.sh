@@ -12,7 +12,7 @@ mkdir "$app/Contents/Resources/Icons"
 cp Icons/{LICENSE,*.svg,*.png} "$app/Contents/Resources/Icons/"
 cp build/TokenBar.icns "$app/Contents/Resources/"
 cp build/TokenBar.iconset/icon_32x32@2x.png "$app/Contents/Resources/TokenBar.png"
-cp collect.py projects.py remote.py remote_agent.py builtin_prices.json "$app/Contents/Resources/"
+cp collect.py projects.py remote.py remote_agent.py agent_catalog.py builtin_prices.json "$app/Contents/Resources/"
 cat > "$app/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>

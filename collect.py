@@ -133,18 +133,17 @@ def _clamp_int(value):
     return MAX_SAFE_INT if num > MAX_SAFE_INT else num
 
 
-def _load_remote_agent():
-    loaded = sys.modules.get('remote_agent')
-    if loaded is not None and hasattr(loaded, 'parse_codex_lines'):
-        return loaded
-    path = Path(__file__).resolve().with_name('remote_agent.py')
-    spec = importlib.util.spec_from_file_location('tokenbar_remote_agent', path)
+def load_sibling(name):
+    path = Path(__file__).resolve().with_name(name + '.py')
+    spec = importlib.util.spec_from_file_location('tokenbar_' + name, path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
 
 
-_AGENT = _load_remote_agent()
+_AGENT = sys.modules.get('remote_agent')
+if not hasattr(_AGENT, 'parse_codex_lines'):
+    _AGENT = load_sibling('remote_agent')
 UUID_RE = _AGENT.UUID_RE
 LINE_MARKERS = _AGENT.LINE_MARKERS
 
@@ -931,11 +930,7 @@ def group_days(rows, zone):
 
 
 def load_projects():
-    path = Path(__file__).resolve().with_name('projects.py')
-    spec = importlib.util.spec_from_file_location('tokenbar_projects', path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    return load_sibling('projects')
 
 
 def main(zone=None, labels=True):
@@ -1125,13 +1120,20 @@ def snapshot(db, zone, labels):
             by_session = {tuple(row[:4]): row[7:9] for row in verified}
             for row in rows[tail_start:]:
                 row.extend(by_session.get(tuple(row[:4]), ()))
+    tools = []
+    try:
+        directory = load_sibling('agent_catalog')
+        recorded = {r[1] for r in rows if r[9] == 'local'}
+        tools = directory.command_catalog(HOME, detected, recorded)
+    except (ImportError, OSError, ValueError, OverflowError):
+        run_warnings.add('工具目录暂不可用')
     builtin_models, builtin_aliases = load_builtin_prices(run_warnings)
     rates, aliases, canonical = resolve_pricing((r[2] for r in rows), prices, builtin_models, builtin_aliases)
     # Keep fallback separate so unmatched models remain identifiable in Pricing.
     rates['*'] = DEFAULT_RATE
     now = dt.datetime.now(zone)
     print(json.dumps(dict(clock=now.strftime("%H:%M:%S"), today=now.date().isoformat(),
-                          rows=rows, projects=catalog, detected=detected, prices=rates, aliases=aliases,
+                          rows=rows, projects=catalog, detected=detected, tools=tools, prices=rates, aliases=aliases,
                           canonicalModels=canonical, sources=sources, warnings=sorted(run_warnings))))
 
 
