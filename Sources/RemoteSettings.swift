@@ -12,10 +12,6 @@ struct RemoteSettings: View {
     @State private var notice = ""
     @State private var noticeIsError = false
 
-    private var hasOnlineSources: Bool {
-        store.snapshot.sources.contains { $0.kind != "snapshot" }
-    }
-
     var body: some View {
         if editing {
             RemoteEditor(
@@ -37,11 +33,12 @@ struct RemoteSettings: View {
     }
 
     private var listView: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        let online = store.snapshot.sources.filter(\.isOnlineSource)
+        return VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 8) {
                 Text("远程来源").font(.headline)
                 Spacer()
-                if hasOnlineSources {
+                if !online.isEmpty {
                     Button(store.syncingRemotes ? "同步中…" : "全部同步", systemImage: "arrow.triangle.2.circlepath") {
                         Task {
                             let feedback = await store.syncRemotes(dueOnly: false)
@@ -91,6 +88,9 @@ struct RemoteSettings: View {
             } else {
                 ScrollView {
                     LazyVStack(spacing: 8) {
+                        if !online.isEmpty {
+                            healthOverview(online)
+                        }
                         ForEach(store.snapshot.sources) { item in
                             sourceCard(item)
                         }
@@ -98,6 +98,48 @@ struct RemoteSettings: View {
                 }
             }
         }
+    }
+
+    private func healthOverview(_ sources: [RemoteSource]) -> some View {
+        let tokens = store.snapshot.remoteTodayTokens(calendar: store.calendar)
+        let now = Int(Date.now.timeIntervalSince1970)
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("多机总览").font(.headline)
+                Spacer()
+                Text("全部智能体 · \(store.snapshot.today ?? dayKey(.now, calendar: store.calendar)) · \(store.zone.identifier)")
+                    .foregroundStyle(.secondary)
+            }
+            Grid(horizontalSpacing: 10, verticalSpacing: 7) {
+                GridRow {
+                    Text("来源").frame(maxWidth: .infinity, alignment: .leading)
+                    Text("今日 Token").gridColumnAlignment(.trailing)
+                    Text("最近成功").frame(width: 90)
+                    Text("最近尝试").frame(width: 90)
+                    Text("同步状态").frame(width: 88, alignment: .trailing).gridColumnAlignment(.trailing)
+                }
+                .foregroundStyle(.secondary)
+                ForEach(sources) { item in
+                    let count = tokens[item.id, default: 0]
+                    let known = item.hasUsageData || count > 0
+                    GridRow {
+                        Text(item.name).frame(maxWidth: .infinity, alignment: .leading).help(item.name)
+                        Text(known ? store.countStyle.tokens(count) : "—")
+                            .help(known ? count.formatted() : "暂无同步数据")
+                        Text(formatSync(item.lastSync))
+                        Text(formatSync(item.lastAttempt))
+                        Text(item.syncLabel(at: now))
+                            .foregroundStyle(item.syncWarning(at: now) ? Color.orange : Color.ink)
+                    }
+                    .accessibilityElement(children: .combine)
+                }
+            }
+            .monospacedDigit()
+        }
+        .font(.caption)
+        .lineLimit(1)
+        .padding(12)
+        .glassInset(radius: 12)
     }
 
     private func sourceCard(_ item: RemoteSource) -> some View {
@@ -184,10 +226,10 @@ struct RemoteSettings: View {
     }
 
     private func formatSync(_ unix: Int) -> String {
+        guard unix > 0 else { return "—" }
         let date = Date(timeIntervalSince1970: TimeInterval(unix))
-        var style = Date.FormatStyle().month(.twoDigits).day(.twoDigits).hour(.twoDigits(amPM: .omitted)).minute()
-        style.timeZone = store.zone
-        return date.formatted(style.locale(Locale(identifier: "zh_CN")))
+        let format: Date.FormatString = "\(month: .twoDigits)-\(day: .twoDigits) \(hour: .twoDigits(clock: .twentyFourHour, hourCycle: .zeroBased)):\(minute: .twoDigits)"
+        return date.formatted(.verbatim(format, timeZone: store.zone, calendar: store.calendar))
     }
 
     private func pickAndImport(into item: RemoteSource) {

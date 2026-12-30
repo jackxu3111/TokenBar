@@ -19,11 +19,46 @@ namespace TokenBar
         string editTarget = "", editPort = "", editPython = "python3", editIdentity = "", editSnapshotPath = "", editStatus = "";
         int editSession = 0;
 
-        string FormatSyncTime(long unix)
+        static string FormatSyncTime(long unix, string reportTime)
         {
-            if (unix <= 0) return "尚未同步";
-            var dt = DateTimeOffset.FromUnixTimeSeconds(unix).LocalDateTime;
-            return "同步 " + dt.ToString("MM-dd HH:mm");
+            if (unix <= 0 || unix > 253402300799L) return "—";
+            if (!String.IsNullOrEmpty(reportTime)) return reportTime;
+            return DateTimeOffset.FromUnixTimeSeconds(unix).ToString("MM-dd HH:mm'Z'", System.Globalization.CultureInfo.InvariantCulture);
+        }
+
+        void AddHealthOverview(StackPanel list, RemoteSource[] sources)
+        {
+            var tokens = data.RemoteTodayTokens();
+            long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            var table = new Canvas { Width = 508, Height = 65 + 24.0 * sources.Length };
+            list.Children.Add(new Border
+            {
+                Child = table, Margin = new Thickness(0, 0, 0, 8),
+                Background = Soft, CornerRadius = new CornerRadius(12)
+            });
+            TextAt(table, "多机总览", 14, 9, 100, 14, Ink, true);
+            TextAt(table, "全部智能体 · " + data.today + " · " + (String.IsNullOrEmpty(lastZone) ? prefs.zone : lastZone),
+                   120, 12, 374, 11, Muted, false, TextAlignment.Right);
+            TextAt(table, "来源", 14, 35, 115, 11, Muted);
+            TextAt(table, "今日 Token", 133, 35, 72, 11, Muted, false, TextAlignment.Right);
+            TextAt(table, "最近成功", 215, 35, 90, 11, Muted, false, TextAlignment.Center);
+            TextAt(table, "最近尝试", 311, 35, 90, 11, Muted, false, TextAlignment.Center);
+            TextAt(table, "同步状态", 405, 35, 89, 11, Muted, false, TextAlignment.Right);
+            double y = 57;
+            foreach (var item in sources)
+            {
+                long value;
+                tokens.TryGetValue(item.id, out value);
+                bool known = item.HasUsageData || value > 0;
+                string count = known ? Count(value) : "—";
+                var color = item.SyncWarning(now) ? Brushes.DarkOrange : Blue;
+                TextAt(table, item.name, 14, y, 115, 12, Ink).ToolTip = item.name;
+                TextAt(table, count, 133, y, 72, 12, Ink, false, TextAlignment.Right).ToolTip = known ? value.ToString("N0") : "暂无同步数据";
+                TextAt(table, FormatSyncTime(item.last_sync, item.last_sync_time), 215, y, 90, 11, Ink, false, TextAlignment.Center);
+                TextAt(table, FormatSyncTime(item.last_attempt, item.last_attempt_time), 311, y, 90, 11, Ink, false, TextAlignment.Center);
+                TextAt(table, item.SyncLabel(now), 405, y, 89, 11, color, false, TextAlignment.Right);
+                y += 24;
+            }
         }
 
         void OpenRemoteEdit(RemoteSource item, string defaultKind = "ssh")
@@ -112,7 +147,8 @@ namespace TokenBar
         {
             var p = canvas;
             var sources = AllSources();
-            bool hasOnline = sources.Any(s => s.kind != "snapshot");
+            var online = sources.Where(s => s.IsOnlineSource).ToArray();
+            bool hasOnline = online.Length > 0;
             TextAt(p, "支持任意服务器的 SSH 拉取、HTTP(S) 接口或离线 JSON 快照。", 20, 56, hasOnline ? 320 : 415, 12, Muted);
             if (hasOnline)
             {
@@ -138,6 +174,7 @@ namespace TokenBar
                 return;
             }
             var list = Scroll(18, top, 528, 632 - top);
+            if (hasOnline) AddHealthOverview(list, online);
             foreach (var item in sources)
             {
                 var cardHeight = String.IsNullOrEmpty(item.last_error) ? 88 : 108;
@@ -172,8 +209,9 @@ namespace TokenBar
                     }
                     Render();
                 };
+                string lastSync = item.last_sync > 0 ? "同步 " + FormatSyncTime(item.last_sync, item.last_sync_time) : "尚未同步";
                 string meta = (String.IsNullOrEmpty(item.endpoint) ? "" : item.endpoint + "  ·  ") +
-                    (prefs.chinese ? Count(item.records) : item.records.ToString("N0")) + " 条记录  ·  " + FormatSyncTime(item.last_sync);
+                    (prefs.chinese ? Count(item.records) : item.records.ToString("N0")) + " 条记录  ·  " + lastSync;
                 TextAt(row, meta, 14, 34, 480, 11, Muted).ToolTip = meta;
                 double btnY = 56;
                 if (!String.IsNullOrEmpty(item.last_error))

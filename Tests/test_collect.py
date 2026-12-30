@@ -747,6 +747,40 @@ class UsageTest(unittest.TestCase):
                 finally:
                     rdb.close()
 
+    def test_remote_health_snapshot(self):
+        import remote
+        with tempfile.TemporaryDirectory() as tmp, closing(remote.open_db(Path(tmp) / 'health.sqlite')) as db:
+            sid = remote.add_source(db, {'name': 'Server', 'kind': 'ssh', 'target': 'dev@host'})['id']
+            shanghai = c.ZoneInfo('Asia/Shanghai')
+            first = c.list_remote_sources(db, shanghai)[0]
+            self.assertEqual((first['sync_status'], first['last_attempt'], first['last_sync_time']), ('never', 0, ''))
+
+            before = int(c.dt.datetime(2026, 6, 1, 15, 59, tzinfo=c.dt.timezone.utc).timestamp())
+            after = before + 60
+            empty = {'schema': 'tokenbar.remote.v1', 'events': {}}
+            with patch.object(remote, 'fetch_source', return_value=empty), patch.object(remote.time, 'time', return_value=before):
+                ok = remote.sync_sources(db, source_id=sid)['sources'][0]
+            self.assertEqual((ok['sync_status'], ok['last_sync'], ok['last_attempt']), ('success', before, before))
+
+            partial = dict(empty, complete=False, events={'one': [after, 's', 'm', 10, 2, 3, 4, 'claude']})
+            with patch.object(remote, 'fetch_source', return_value=partial), patch.object(remote.time, 'time', return_value=after):
+                remote.sync_sources(db, source_id=sid)
+            info = c.list_remote_sources(db, shanghai)[0]
+            self.assertEqual((info['sync_status'], info['last_sync'], info['last_attempt']), ('partial', before, after))
+            self.assertEqual((info['last_sync_time'], info['last_attempt_time']), ('06-01 23:59', '06-02 00:00'))
+            self.assertEqual(c.remote_rows(db, [], shanghai)[0][0], '2026-06-02')
+            self.assertEqual(c.list_remote_sources(db, c.ZoneInfo('UTC'))[0]['last_attempt_time'], '06-01 16:00')
+            self.assertEqual(c.remote_rows(db, [], c.ZoneInfo('UTC'))[0][0], '2026-06-01')
+
+            with patch.object(remote, 'fetch_source', side_effect=remote.RemoteError('SSH 连接超时')), \
+                    patch.object(remote.time, 'time', return_value=after + 1):
+                failed = remote.sync_sources(db, source_id=sid)['sources'][0]
+            self.assertEqual((failed['sync_status'], failed['last_sync'], failed['last_attempt']), ('failed', before, after + 1))
+            self.assertEqual(failed['records'], 1)
+            with patch.object(remote, 'fetch_source', return_value=empty), patch.object(remote.time, 'time', return_value=after + 2):
+                recovered = remote.sync_sources(db, source_id=sid)['sources'][0]
+            self.assertEqual((recovered['sync_status'], recovered['last_sync'], recovered['last_error']), ('success', after + 2, ''))
+
     def test_batch_c_sync_state_machine(self):
         import remote
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {'TOKENBAR_SECRET_BACKEND': 'file'}):

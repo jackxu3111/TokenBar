@@ -12,6 +12,7 @@ import SwiftUI
             precondition(result.warnings == [id] && result.projects.isEmpty)
         }
         let fixture = try projectFixture()
+        try checkRemoteHealth()
         try checkProjects(fixture)
         try checkProjectPreferences(fixture)
         try await checkProjectStore(fixture, probe: probe)
@@ -124,9 +125,14 @@ import SwiftUI
         let localRow = try JSONDecoder().decode(Entry.self, from: Data("[\"\(todayStr)\",\"claude\",\"claude-sonnet-4-6\",\"local123456\",1,1000,200,300,0,\"local\"]".utf8))
         let remoteARow = try JSONDecoder().decode(Entry.self, from: Data("[\"\(todayStr)\",\"claude\",\"claude-sonnet-4-6\",\"remA1234567\",2,5000,1000,2000,0,\"remote-a\"]".utf8))
         let remoteBRow = try JSONDecoder().decode(Entry.self, from: Data("[\"2026-01-10\",\"codex\",\"gpt-5.6-luna\",\"remB1234567\",1,3000,500,0,0,\"remote-b\"]".utf8))
+        let recent = Int(Date.now.timeIntervalSince1970) - 120
         let mockSources = [
-            RemoteSource(id: "remote-a", name: "公司 GPU 机", kind: "ssh", enabled: true, autoSync: true, lastSync: 1767000000, lastError: "", records: 2, endpoint: "dev@gpu-box", hasToken: false, port: 22, python: "python3", identity: ""),
-            RemoteSource(id: "remote-b", name: "阿里云开发机", kind: "http", enabled: true, autoSync: false, lastSync: 1766900000, lastError: "连接超时", records: 1, endpoint: "https://example.com/v1/usage", hasToken: true, port: 22, python: "python3", identity: "")
+            RemoteSource(id: "remote-a", name: "公司 GPU 机", kind: "ssh", enabled: true, autoSync: true,
+                         lastSync: recent, lastError: "", records: 2, endpoint: "dev@gpu-box", hasToken: false,
+                         port: 22, python: "python3", identity: "", lastAttempt: recent, syncStatus: "success"),
+            RemoteSource(id: "remote-b", name: "阿里云开发机", kind: "http", enabled: true, autoSync: false,
+                         lastSync: recent - 90000, lastError: "连接超时", records: 1, endpoint: "https://example.com/v1/usage",
+                         hasToken: true, port: 22, python: "python3", identity: "", lastAttempt: recent, syncStatus: "failed")
         ]
         let multiNames = ["remote-a": "公司 GPU 机", "remote-b": "阿里云开发机"]
         let multiRows = [localRow, remoteARow, remoteBRow]
@@ -282,7 +288,6 @@ import SwiftUI
             store.exitProject()
             store.selectGroup(dark ? 1 : 0)
             store.source = file == "remote" ? "remote-a" : ""
-            store.openRemoteSettings = file == "remotes"
             store.settings = file == "settings" || file == "remotes"
             if file == "subset" { store.setAgents(subset) } else { store.setAgents(nil) }
             store.sortByCost = file == "projects-cost"
@@ -319,7 +324,15 @@ import SwiftUI
             }
             if file == "project-manager" { store.openProjectManager(editing: store.pinnedProjects.first) }
             precondition(store.panelHeight == (file == "compact" ? 427 : 686))
-            let view = NSHostingView(rootView: Panel(store:store).background(Color(nsColor:.windowBackgroundColor)))
+            // Offscreen rendering can capture AgentSettings before its onAppear navigation runs.
+            let preview = Group {
+                if file == "remotes" {
+                    RemoteSettings(store: store, showing: .constant(true)).padding(.horizontal, 18).padding(.vertical, 58)
+                } else {
+                    Panel(store: store)
+                }
+            }
+            let view = NSHostingView(rootView: preview.background(Color(nsColor:.windowBackgroundColor)))
             view.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
             view.frame = NSRect(x:0,y:0,width:564,height:store.panelHeight)
             view.layoutSubtreeIfNeeded()
@@ -332,6 +345,39 @@ import SwiftUI
 }
 
 private extension Check {
+    static func checkRemoteHealth() throws {
+        let json = """
+        {"today":"2026-06-02","prices":{},"warnings":[],"aliases":{},"detected":[],
+         "rows":[["2026-06-02","claude","m","",1,10,2,3,4,"a"],
+                 ["2026-06-02","ext","m","",1,5,0,0,0,"a"],
+                 ["2026-06-01","claude","m","",1,90,0,0,0,"a"],
+                 ["2026-06-02","claude","m","",1,99,0,0,0,"local"],
+                 ["2026-06-02","codex","m","",1,9223372036854775807,1,0,0,"b"]],
+         "sources":[{"id":"a","name":"A","kind":"http","enabled":true,"auto_sync":false,
+                     "last_sync":100,"last_attempt":160,"sync_status":"partial","last_error":"warning",
+                     "records":3,"endpoint":"","has_token":false,"port":0,"python":"","identity":""},
+                    {"id":"b","name":"B","kind":"ssh","enabled":true,"auto_sync":true,
+                     "last_sync":0,"last_error":"","records":0,"endpoint":"","has_token":false,
+                     "port":22,"python":"python3","identity":""}]}
+        """
+        let sample = try JSONDecoder().decode(Snapshot.self, from: Data(json.utf8))
+        let tokens = sample.remoteTodayTokens(calendar: reportingCalendar(TimeZone(identifier: "Asia/Shanghai")!))
+        precondition(tokens == ["a": 24, "b": Int.max])
+        let partial = sample.sources[0], legacy = sample.sources[1]
+        precondition(partial.isOnlineSource && partial.lastSync == 100 && partial.lastAttempt == 160)
+        precondition(partial.syncLabel(at: 86_499) == "局部异常" && partial.syncLabel(at: 86_500) == "局部异常 · 过期")
+        precondition(legacy.isOnlineSource && legacy.lastAttempt == 0 && !legacy.hasUsageData)
+        precondition(legacy.syncLabel(at: 100) == "尚未同步")
+        func source(_ kind: String, enabled: Bool = true, error: String = "") -> RemoteSource {
+            RemoteSource(id: "c", name: "C", kind: kind, enabled: enabled, autoSync: false,
+                         lastSync: 100, lastError: error, records: 0, endpoint: "", hasToken: false,
+                         port: 0, python: "", identity: "")
+        }
+        precondition(!source("ssh", enabled: false).isOnlineSource && !source("snapshot").isOnlineSource)
+        precondition(source("ssh").hasUsageData && source("ssh").syncLabel(at: 101) == "成功")
+        precondition(source("http", error: "timeout").syncLabel(at: 101) == "同步失败")
+    }
+
     static let git = "aaaa110000000001", dir = "aaaa220000000002"
     static let other = "cccc000000000003", cloud = "dddd000000000004"
     static let unlabeled = "eeee000000000005"

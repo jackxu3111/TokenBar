@@ -12,8 +12,44 @@ namespace TokenBar
     {
         static bool Near(double a, double b) => Math.Abs(a - b) <= 1e-8 + 1e-12 * Math.Max(1, Math.Abs(b));
 
+        bool CheckRemoteHealth()
+        {
+            var sample = new Snapshot
+            {
+                today = "2026-06-02",
+                rows = new[]
+                {
+                    new object[] { "2026-06-02", "claude", "m", "", 1, 10, 2, 3, 4, "a" },
+                    new object[] { "2026-06-02", "ext", "m", "", 1, 5, 0, 0, 0, "a" },
+                    new object[] { "2026-06-01", "claude", "m", "", 1, 90, 0, 0, 0, "a" },
+                    new object[] { "2026-06-02", "claude", "m", "", 1, 99, 0, 0, 0, "local" },
+                    new object[] { "2026-06-02", "codex", "m", "", 1, long.MaxValue, 1, 0, 0, "b" }
+                }
+            };
+            var tokens = sample.RemoteTodayTokens();
+            if (tokens.Count != 2 || tokens["a"] != 24 || tokens["b"] != long.MaxValue) return false;
+            var partialSource = Json.Deserialize<RemoteSource>(
+                "{\"kind\":\"http\",\"enabled\":true,\"auto_sync\":false,\"last_sync\":100,\"last_attempt\":160," +
+                "\"sync_status\":\"partial\",\"last_attempt_time\":\"06-02 00:00\",\"last_error\":\"warning\"}");
+            if (!partialSource.IsOnlineSource || partialSource.last_sync != 100 || partialSource.last_attempt != 160) return false;
+            if (partialSource.SyncLabel(86499) != "局部异常" || partialSource.SyncLabel(86500) != "局部异常 · 过期") return false;
+            if (FormatSyncTime(partialSource.last_attempt, partialSource.last_attempt_time) != "06-02 00:00") return false;
+            var legacy = Json.Deserialize<RemoteSource>("{\"kind\":\"ssh\",\"enabled\":true,\"last_sync\":0}");
+            if (!legacy.IsOnlineSource || legacy.last_attempt != 0 || legacy.HasUsageData || legacy.SyncLabel(100) != "尚未同步") return false;
+            legacy.last_sync = 100;
+            if (!legacy.HasUsageData || legacy.SyncLabel(101) != "成功") return false;
+            legacy.last_error = "timeout";
+            if (legacy.SyncLabel(101) != "同步失败") return false;
+            legacy.enabled = false;
+            if (legacy.IsOnlineSource) return false;
+            legacy.enabled = true;
+            legacy.kind = "snapshot";
+            return !legacy.IsOnlineSource;
+        }
+
         int Smoke()
         {
+            if (!CheckRemoteHealth()) return 75;
             if (prefs.zone != "UTC" || !prefs.chinese || !prefs.cost || prefs.fx != 7.25) return 8;
             if (!prefs.projectLabels || group != 3 || projectScope != null) return 11;
             var legacyPrefs = Json.Deserialize<Preferences>("{\"zone\":\"UTC\",\"chinese\":true}");
@@ -124,7 +160,9 @@ namespace TokenBar
                 new RemoteSource
                 {
                     id = "remote-1", name = "测试云主机", kind = "ssh", enabled = true, auto_sync = true,
-                    last_sync = 1767000000, last_error = "", records = 2, endpoint = "dev@cloud-box",
+                    last_sync = 1767000000, last_attempt = 1767000000, sync_status = "success",
+                    last_sync_time = "12-29 17:20", last_attempt_time = "12-29 17:20",
+                    last_error = "", records = 2, endpoint = "dev@cloud-box",
                     port = 22, python = "python3", identity = ""
                 }
             };

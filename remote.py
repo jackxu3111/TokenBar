@@ -1235,7 +1235,7 @@ def sync_sources(db, source_id=None, due_only=False, min_interval=300):
                     continue
                 merge_events(db, sid, rows)
                 if partial_warnings:
-                    msg = '部分远端日志异常：' + '、'.join(partial_warnings)
+                    msg = collect.PARTIAL_SYNC_PREFIX + '、'.join(partial_warnings)
                     db.execute('update remote_sources set last_attempt=?, last_error=? where id=?', (attempt_ts, msg, sid))
                     errors[sid] = msg
                 else:

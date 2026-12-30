@@ -27,6 +27,10 @@ namespace TokenBar
         public bool enabled { get; set; }
         public bool auto_sync { get; set; }
         public long last_sync { get; set; }
+        public long last_attempt { get; set; }
+        public string last_sync_time { get; set; }
+        public string last_attempt_time { get; set; }
+        public string sync_status { get; set; }
         public string last_error { get; set; }
         public long records { get; set; }
         public string endpoint { get; set; }
@@ -35,6 +39,31 @@ namespace TokenBar
         public int port { get; set; }
         public string python { get; set; }
         public string identity { get; set; }
+
+        public bool IsOnlineSource => enabled && (kind == "ssh" || kind == "http");
+        public bool HasUsageData => last_sync > 0 || records > 0;
+
+        bool Stale(long now) => last_sync > 0 && now - last_sync >= 86400;
+
+        public bool SyncWarning(long now) =>
+            Stale(now) || sync_status == "partial" || sync_status == "failed" || !String.IsNullOrEmpty(last_error);
+
+        public string SyncLabel(long now)
+        {
+            string result;
+            switch (sync_status)
+            {
+                case "partial": result = "局部异常"; break;
+                case "failed": result = "同步失败"; break;
+                case "success": result = "成功"; break;
+                case "never": result = "尚未同步"; break;
+                default: // Older snapshots only have last_error and last_sync.
+                    if (!String.IsNullOrEmpty(last_error)) result = "同步失败";
+                    else result = last_sync > 0 ? "成功" : "尚未同步";
+                    break;
+            }
+            return Stale(now) ? result + " · 过期" : result;
+        }
 
         public string KindLabel()
         {
@@ -193,6 +222,16 @@ namespace TokenBar
         public RemoteSource[] sources { get; set; }
         public string[] warnings { get; set; }
         public Dictionary<string, ProjectInfo> projects { get; set; }
+
+        public Dictionary<string, long> RemoteTodayTokens()
+        {
+            var day = DateTime.ParseExact(today, "yyyy-MM-dd", CultureInfo.InvariantCulture);
+            var remote = new Snapshot
+            {
+                rows = rows.Where(r => (string)r[0] == today && r.Length > 9 && r[9] != null && (string)r[9] != "local").ToArray()
+            };
+            return new Report(remote, day, 1, day, null, 0, null, "", null).SourceTokens;
+        }
 
         public static double[] ResolveRate(Snapshot snap, Dictionary<string, double[]> custom, string model, out PriceSource source)
         {

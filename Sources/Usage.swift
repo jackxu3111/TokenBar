@@ -114,6 +114,8 @@ struct RemoteSource: Decodable, Sendable, Identifiable, Hashable {
     let enabled: Bool
     let autoSync: Bool
     let lastSync: Int
+    let lastAttempt: Int
+    let syncStatus: String
     let lastError: String
     let records: Int
     let endpoint: String
@@ -126,7 +128,8 @@ struct RemoteSource: Decodable, Sendable, Identifiable, Hashable {
     init(
         id: String, name: String, kind: String, enabled: Bool, autoSync: Bool,
         lastSync: Int, lastError: String, records: Int, endpoint: String, hasToken: Bool,
-        allowInsecureHttp: Bool = false, port: Int, python: String, identity: String
+        allowInsecureHttp: Bool = false, port: Int, python: String, identity: String,
+        lastAttempt: Int = 0, syncStatus: String = ""
     ) {
         self.id = id
         self.name = name
@@ -134,6 +137,8 @@ struct RemoteSource: Decodable, Sendable, Identifiable, Hashable {
         self.enabled = enabled
         self.autoSync = autoSync
         self.lastSync = lastSync
+        self.lastAttempt = lastAttempt
+        self.syncStatus = syncStatus
         self.lastError = lastError
         self.records = records
         self.endpoint = endpoint
@@ -148,6 +153,8 @@ struct RemoteSource: Decodable, Sendable, Identifiable, Hashable {
         case id, name, kind, enabled
         case autoSync = "auto_sync"
         case lastSync = "last_sync"
+        case lastAttempt = "last_attempt"
+        case syncStatus = "sync_status"
         case lastError = "last_error"
         case records, endpoint
         case hasToken = "has_token"
@@ -163,6 +170,8 @@ struct RemoteSource: Decodable, Sendable, Identifiable, Hashable {
         enabled = try c.decode(Bool.self, forKey: .enabled)
         autoSync = try c.decode(Bool.self, forKey: .autoSync)
         lastSync = try c.decode(Int.self, forKey: .lastSync)
+        lastAttempt = try c.decodeIfPresent(Int.self, forKey: .lastAttempt) ?? 0
+        syncStatus = try c.decodeIfPresent(String.self, forKey: .syncStatus) ?? ""
         lastError = try c.decode(String.self, forKey: .lastError)
         records = try c.decode(Int.self, forKey: .records)
         endpoint = try c.decode(String.self, forKey: .endpoint)
@@ -171,6 +180,32 @@ struct RemoteSource: Decodable, Sendable, Identifiable, Hashable {
         port = try c.decode(Int.self, forKey: .port)
         python = try c.decode(String.self, forKey: .python)
         identity = try c.decode(String.self, forKey: .identity)
+    }
+
+    var isOnlineSource: Bool { enabled && (kind == "ssh" || kind == "http") }
+
+    var hasUsageData: Bool { lastSync > 0 || records > 0 }
+
+    private func stale(at now: Int) -> Bool {
+        lastSync > 0 && now - lastSync >= 86_400
+    }
+
+    func syncWarning(at now: Int) -> Bool {
+        stale(at: now) || syncStatus == "partial" || syncStatus == "failed" || !lastError.isEmpty
+    }
+
+    func syncLabel(at now: Int) -> String {
+        let result: String
+        switch syncStatus {
+        case "partial": result = "局部异常"
+        case "failed": result = "同步失败"
+        case "success": result = "成功"
+        case "never": result = "尚未同步"
+        default: // Older snapshots only have last_error and last_sync.
+            if !lastError.isEmpty { result = "同步失败" }
+            else { result = lastSync > 0 ? "成功" : "尚未同步" }
+        }
+        return stale(at: now) ? result + " · 过期" : result
     }
 
     var kindLabel: String {
@@ -192,10 +227,17 @@ struct Snapshot: Decodable, Sendable {
     var projects: [String: ProjectInfo] = [:]
     var canonicalModels: [String: String] = [:]
     var sources: [RemoteSource] = []
+    var today: String?
+
+    func remoteTodayTokens(calendar: Calendar) -> [String: Int] {
+        let day = today ?? dayKey(.now, calendar: calendar)
+        let remoteRows = rows.filter { $0.day == day && $0.source != "local" }
+        return Report(rows: remoteRows, selected: day, calendar: calendar).sourceTokens
+    }
 }
 
 extension Snapshot {
-    private enum CodingKeys: CodingKey { case rows, prices, warnings, aliases, detected, projects, canonicalModels, sources }
+    private enum CodingKeys: CodingKey { case rows, prices, warnings, aliases, detected, projects, canonicalModels, sources, today }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -208,6 +250,7 @@ extension Snapshot {
         projects = labels.filter { !normalizeProjectID($0.key).isEmpty }
         canonicalModels = try c.decodeIfPresent([String: String].self, forKey: .canonicalModels) ?? [:]
         sources = try c.decodeIfPresent([RemoteSource].self, forKey: .sources) ?? []
+        today = try c.decodeIfPresent(String.self, forKey: .today)
     }
 }
 

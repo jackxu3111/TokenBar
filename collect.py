@@ -560,17 +560,34 @@ def migrate_legacy_gcp(db, warnings_set=None):
             db.execute("insert or replace into meta values('legacy_gcp_migrated','1')")
 
 
-def list_remote_sources(db):
+# v1.0 stores partial and failed attempts in the same diagnostic column.
+PARTIAL_SYNC_PREFIX = '部分远端日志异常：'
+
+
+def _sync_status(last_sync, last_error):
+    if last_error:
+        return 'partial' if last_error.startswith(PARTIAL_SYNC_PREFIX) else 'failed'
+    return 'success' if last_sync else 'never'
+
+
+def _sync_time(timestamp, zone):
+    # Windows .NET Framework cannot resolve the report's IANA zone directly.
+    if not timestamp or not 0 < timestamp <= MAX_EVENT_TIME:
+        return ''
+    return dt.datetime.fromtimestamp(timestamp, zone).strftime('%m-%d %H:%M')
+
+
+def list_remote_sources(db, zone=None):
     rows = db.execute("""
         select s.id, s.name, s.kind, s.config, s.enabled, s.auto_sync,
-               s.last_sync, s.last_error, coalesce(c.cnt, 0)
+               s.last_sync, s.last_attempt, s.last_error, coalesce(c.cnt, 0)
         from remote_sources s
         left join (select source_id, count(*) as cnt from remote_events group by source_id) c
           on c.source_id = s.id
         order by s.sort_order, s.created_at, s.id
     """).fetchall()
     result = []
-    for sid, name, kind, raw_cfg, enabled, auto_sync, last_sync, last_error, records in rows:
+    for sid, name, kind, raw_cfg, enabled, auto_sync, last_sync, last_attempt, last_error, records in rows:
         try:
             cfg = json.loads(raw_cfg or '{}')
             if not isinstance(cfg, dict):
@@ -602,6 +619,10 @@ def list_remote_sources(db):
             'enabled': bool(enabled),
             'auto_sync': bool(auto_sync),
             'last_sync': int(last_sync or 0),
+            'last_attempt': int(last_attempt or 0),
+            'last_sync_time': _sync_time(last_sync, zone),
+            'last_attempt_time': _sync_time(last_attempt, zone),
+            'sync_status': _sync_status(last_sync, last_error),
             'last_error': last_error or '',
             'records': int(records or 0),
             'endpoint': str(endpoint or ''),
@@ -936,7 +957,7 @@ def snapshot(db, zone, labels):
         db.execute('delete from codex_legacy where tail_id not in (select id from tail)')
         rows = group_days(rows,zone)
         rows.extend(remote_rows(db,seen,zone))
-        sources = list_remote_sources(db)
+        sources = list_remote_sources(db, zone)
         tail = db.execute('select id,t,app,model,sid,i,o,r,w from tail').fetchall()
         tail_rows = group_days(((t,a,m,s,1,*v) for _,t,a,m,s,*v in tail),zone)
         rows = [[*r[:9], r[9] if len(r)>9 else 'local', False] for r in rows]
