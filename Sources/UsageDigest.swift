@@ -63,40 +63,46 @@ struct UsageDigest {
         zone = calendar.timeZone.identifier
         total = report.sum
         activeDays = report.daily.values.filter { $0.tokens > 0 }.count
+        // A project alias may also be a connection target, including a different source's host.
+        var reserved = Set(sources.map { $0.id.lowercased() })
+        for source in sources {
+            let host = source.kind == "ssh" ? source.endpoint.split(separator: "@").last.map(String.init)
+                                             : URL(string: source.endpoint)?.host
+            if let host { reserved.insert(host.lowercased()) }
+        }
         let assigned = report.groups.filter { !$0.key.isEmpty && $0.value.tokens > 0 }.mapValues(\.tokens)
         projectCount = assigned.count
-        var projectLines = Self.breakdown("项目", counts: assigned) { id in
+        var projectLines = Self.breakdown("项目", counts: assigned, reserved: reserved) { id in
             aliases[id] ?? projects[id]?.name
         }
         if report.unassignedTokens > 0 {
             projectLines.append(Line(label: "未归类", name: nil, tokens: report.unassignedTokens))
         }
         self.projects = projectLines
-        self.sources = Self.breakdown("来源", counts: report.sourceTokens) { id in
+        self.sources = Self.breakdown("来源", counts: report.sourceTokens, reserved: reserved) { id in
             if id == "local" { return "本机" }
-            guard let source = sources.first(where: { $0.id == id }), source.name != id else { return nil }
-            let host = source.kind == "ssh" ? source.endpoint.split(separator: "@").last.map(String.init)
-                                             : URL(string: source.endpoint)?.host
-            if source.name.lowercased() == host?.lowercased() { return nil }
-            return source.name
+            return sources.first(where: { $0.id == id })?.name
         }
     }
 
     // Unknown names, paths, hosts, hash-like IDs and Markdown syntax stay anonymous.
-    private static func safeName(_ raw: String?) -> String? {
+    private static func safeName(_ raw: String?, reserved: Set<String>) -> String? {
         guard let raw, !raw.isEmpty, raw.utf16.count <= 64,
+              !reserved.contains(raw.lowercased()),
               raw.range(of: #"^[\p{L}\p{N}][\p{L}\p{N} -]*\z"#, options: .regularExpression) != nil,
-              raw.range(of: #"[0-9a-fA-F]{10}"#, options: .regularExpression) == nil else { return nil }
+              !raw.hasSuffix(" "),
+              raw.range(of: #"[0-9a-fA-F](?:[ -]*[0-9a-fA-F]){9}"#, options: .regularExpression) == nil else { return nil }
         return raw
     }
 
-    private static func breakdown(_ kind: String, counts: [String: Int], name: (String) -> String?) -> [Line] {
+    private static func breakdown(_ kind: String, counts: [String: Int], reserved: Set<String>,
+                                  name: (String) -> String?) -> [Line] {
         let ranked = counts.filter { $0.value > 0 }.sorted {
             $0.value == $1.value ? $0.key < $1.key : $0.value > $1.value
         }
         let letters = ["A", "B", "C"]
         var lines = ranked.prefix(letters.count).enumerated().map { index, item in
-            Line(label: kind + " " + letters[index], name: safeName(name(item.key)), tokens: item.value)
+            Line(label: kind + " " + letters[index], name: safeName(name(item.key), reserved: reserved), tokens: item.value)
         }
         let rest = ranked.dropFirst(letters.count).reduce(0) { clampedAdd($0, $1.value) }
         if rest > 0 { lines.append(Line(label: "其他" + kind, name: nil, tokens: rest)) }

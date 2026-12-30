@@ -503,7 +503,8 @@ private extension Check {
         precondition(!named.contains("private") && !named.contains("variant") && !named.contains(git))
         precondition(!digest.markdown(anonymousSources: false).contains("演示项目"))
         precondition(!digest.markdown(anonymousProjects: false).contains("开发机"))
-        for unsafe in ["/private/path", "https://private/?q=1", "abcdef0123456789", "[private](x)"] {
+        for unsafe in ["/private/path", "https://private/?q=1", "abcdef0123456789", "[private](x)",
+                       "0123-4567-89ab-cdef", "0123 4567 89ab cdef", "PRIVATE", "PRIVATE-REMOTE"] {
             store.setProjectAlias(unsafe, for: git)
             store.snapshot.sources[0] = RemoteSource(id: "private-remote", name: unsafe, kind: "http",
                 enabled: true, autoSync: false, lastSync: 0, lastError: "", records: 1,

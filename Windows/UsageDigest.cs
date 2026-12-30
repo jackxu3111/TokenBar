@@ -50,10 +50,20 @@ namespace TokenBar
             var report = data.PeriodReport(start, end, source, included, custom);
             total = report.Sum;
             activeDays = report.Daily.Values.Count(day => day.Tokens > 0);
+            var reserved = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var item in data.sources ?? Array.Empty<RemoteSource>())
+            {
+                reserved.Add(item.id);
+                Uri url;
+                if (item.kind == "http" && Uri.TryCreate(item.endpoint, UriKind.Absolute, out url))
+                    reserved.Add(url.Host);
+                else if (item.kind == "ssh")
+                    reserved.Add((item.endpoint ?? "").Split('@').Last());
+            }
             var assigned = report.Groups.Where(pair => pair.Key != "" && pair.Value.Tokens > 0)
                                         .ToDictionary(pair => pair.Key, pair => pair.Value.Tokens);
             projectCount = assigned.Count;
-            projects = Breakdown("项目", assigned, id =>
+            projects = Breakdown("项目", assigned, reserved, id =>
             {
                 string alias;
                 if (aliases != null && aliases.TryGetValue(id, out alias)) return alias;
@@ -62,28 +72,23 @@ namespace TokenBar
             });
             if (report.UnassignedTokens > 0)
                 projects.Add(new Line { Label = "未归类", Tokens = report.UnassignedTokens });
-            sources = Breakdown("来源", report.SourceTokens, id =>
+            sources = Breakdown("来源", report.SourceTokens, reserved, id =>
             {
                 if (id == "local") return "本机";
-                var item = data.sources?.FirstOrDefault(s => s.id == id);
-                if (item == null || item.name == id) return null;
-                string host = (item.endpoint ?? "").Split('@').Last();
-                Uri url;
-                if (item.kind == "http" && Uri.TryCreate(item.endpoint, UriKind.Absolute, out url)) host = url.Host;
-                if (String.Equals(item.name, host, StringComparison.OrdinalIgnoreCase)) return null;
-                return item.name;
+                return data.sources?.FirstOrDefault(s => s.id == id)?.name;
             });
         }
 
-        static string SafeName(string raw)
+        static string SafeName(string raw, HashSet<string> reserved)
         {
-            if (String.IsNullOrEmpty(raw) || raw.Length > 64 ||
-                !Regex.IsMatch(raw, @"^[\p{L}\p{N}][\p{L}\p{N} -]*\z") || Regex.IsMatch(raw, "[0-9a-fA-F]{10}"))
+            if (String.IsNullOrEmpty(raw) || raw.Length > 64 || raw.EndsWith(" ", StringComparison.Ordinal) ||
+                reserved.Contains(raw) || !Regex.IsMatch(raw, @"^[\p{L}\p{N}][\p{L}\p{N} -]*\z") ||
+                Regex.IsMatch(raw, "[0-9a-fA-F](?:[ -]*[0-9a-fA-F]){9}"))
                 return null;
             return raw;
         }
 
-        static List<Line> Breakdown(string kind, Dictionary<string, long> counts, Func<string, string> name)
+        static List<Line> Breakdown(string kind, Dictionary<string, long> counts, HashSet<string> reserved, Func<string, string> name)
         {
             var ranked = counts.Where(pair => pair.Value > 0).OrderByDescending(pair => pair.Value)
                                .ThenBy(pair => pair.Key, StringComparer.Ordinal);
@@ -92,7 +97,7 @@ namespace TokenBar
             foreach (var pair in ranked)
             {
                 if (lines.Count < 3)
-                    lines.Add(new Line { Label = kind + " " + "ABC"[lines.Count], Name = SafeName(name(pair.Key)), Tokens = pair.Value });
+                    lines.Add(new Line { Label = kind + " " + "ABC"[lines.Count], Name = SafeName(name(pair.Key), reserved), Tokens = pair.Value });
                 else rest = Total.ClampedAdd(rest, pair.Value);
             }
             if (rest > 0) lines.Add(new Line { Label = "其他" + kind, Tokens = rest });

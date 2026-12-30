@@ -135,7 +135,8 @@ namespace TokenBar
             if (!named.Contains("演示项目") || !named.Contains("开发机") || !named.Contains("USD 6.6000")) return false;
             if (named.Contains("private") || named.Contains("variant") || named.Contains(pid)) return false;
             if (digest.Markdown(false).Contains("开发机") || digest.Markdown(true, false).Contains("演示项目")) return false;
-            foreach (string unsafeName in new[] { "/private/path", "https://private/?q=1", "abcdef0123456789", "[private](x)" })
+            foreach (string unsafeName in new[] { "/private/path", "https://private/?q=1", "abcdef0123456789", "[private](x)",
+                                                  "0123-4567-89ab-cdef", "0123 4567 89ab cdef", "PRIVATE", "PRIVATE-REMOTE" })
             {
                 aliases[pid] = unsafeName;
                 sample.sources[0].name = unsafeName;
