@@ -2,6 +2,7 @@
 import argparse
 import base64
 import ctypes
+import datetime as dt
 from ctypes import wintypes
 import ipaddress
 import json
@@ -46,6 +47,7 @@ MAX_ID_LEN = 256
 MAX_COUNT = 10 ** 12
 MAX_TIME = 4102444800
 SUPPORTED_SCHEMA = 'tokenbar.remote.v1'
+DEVICE_SCHEMA = 'tokenbar.device.v1'
 AGENT_SCRIPT = Path(__file__).resolve().parent / 'remote_agent.py'
 SECRET_SERVICE = 'org.tokenbar.TokenBar.remote'
 _SECRET_STORE_OVERRIDE = None
@@ -1255,7 +1257,83 @@ def sync_sources(db, source_id=None, due_only=False, min_interval=300):
     }
 
 
+def _validate_device_rows(rows):
+    if not isinstance(rows, list) or not rows or len(rows) > MAX_EVENTS:
+        raise RemoteError('设备快照为空或记录数超出上限')
+    for row in rows:
+        if not isinstance(row, list) or len(row) != 9:
+            raise RemoteError('设备快照记录格式无效')
+        when, app, model, sid, *counts = row
+        if isinstance(when, str):
+            try:
+                day = dt.date.fromisoformat(when)
+                if day.isoformat() != when or not 1970 <= day.year < 2100:
+                    raise ValueError
+            except ValueError:
+                raise RemoteError('设备快照日期无效')
+        elif type(when) is not int or not 0 < when < MAX_TIME:
+            raise RemoteError('设备快照时间戳无效')
+        if not (isinstance(app, str) and APP_RE.fullmatch(app)
+                and isinstance(model, str) and MODEL_RE.fullmatch(model)
+                and isinstance(sid, str) and (not sid or HEX16_RE.fullmatch(sid))):
+            raise RemoteError('设备快照包含无效的智能体、模型或会话标识')
+        if any(type(n) is not int or not 0 <= n < MAX_COUNT for n in counts):
+            raise RemoteError('设备快照计数无效')
+
+
+def export_local(db):
+    # The collector commits baseline and the already de-duplicated tail together.
+    # Never forward imported sources, project labels, pricing or credentials.
+    with db:
+        db.execute("insert or ignore into meta values('device_id',?)", (secrets.token_hex(16),))
+        device_id = db.execute("select value from meta where key='device_id'").fetchone()[0]
+        generated = time.time_ns()
+        try:
+            saved = db.execute('select data from baseline where id=1').fetchone()
+            rows = json.loads(saved[0])[0] if saved else []
+            rows.extend(list(r) for r in db.execute('select t,app,model,sid,1,i,o,r,w from tail'))
+        except (sqlite3.Error, ValueError, IndexError, AttributeError):
+            raise RemoteError('本机用量缓存不可用，请先刷新看板')
+    _validate_device_rows(rows)
+    return dict(schema=DEVICE_SCHEMA, device_id=device_id, generated_at_ns=generated,
+                complete=True, records=len(rows), rows=rows)
+
+
+def _import_device(db, raw, source_id, name):
+    device, generated, rows = raw.get('device_id'), raw.get('generated_at_ns'), raw.get('rows')
+    _validate_device_rows(rows)
+    if (not isinstance(device, str) or not re.fullmatch('[0-9a-f]{32}', device)
+            or type(generated) is not int or not 0 < generated < MAX_TIME * 10**9
+            or raw.get('complete') is not True or raw.get('records') != len(rows)):
+        raise RemoteError('设备快照不完整或标识无效')
+    data = json.dumps(rows, separators=(',', ':'))
+    now = int(time.time())
+    with db:
+        db.execute('begin immediate')
+        if db.execute("select 1 from meta where key='device_id' and value=?", (device,)).fetchone():
+            raise RemoteError('不能导入本机的设备快照')
+        previous = db.execute('select source_id,generated_at from remote_device_snapshots where device_id=?',
+                              (device,)).fetchone()
+        if source_id and (not previous or source_id != previous[0]):
+            raise RemoteError('设备与目标来源不匹配，请单独导入')
+        if previous:
+            source_id, last = previous
+            if generated < last:
+                raise RemoteError('已有更新的设备快照')
+            db.execute('update remote_sources set last_sync=?,last_error=? where id=?', (now, '', source_id))
+        else:
+            source_id = 'remote-' + secrets.token_hex(8)
+            db.execute("""insert into remote_sources(id,name,kind,auto_sync,last_sync,created_at,sort_order)
+                          select ?,?,'snapshot',0,?,?,coalesce(max(sort_order),-1)+1 from remote_sources""",
+                       (source_id, validate_name(name or '设备快照'), now, now))
+        db.execute('insert or replace into remote_device_snapshots values(?,?,?,?,?)',
+                   (source_id, device, generated, len(rows), data))
+    return dict(ok=True, source=_find_meta(db, source_id), imported=len(rows), total=len(rows))
+
+
 def import_snapshot(db, raw_data, source_id=None, name=None):
+    if isinstance(raw_data, dict) and raw_data.get('schema') == DEVICE_SCHEMA:
+        return _import_device(db, raw_data, source_id, name)
     rows = parse_events(raw_data)
     if not rows:
         raise RemoteError('快照中没有可用的用量记录')
@@ -1264,6 +1342,8 @@ def import_snapshot(db, raw_data, source_id=None, name=None):
         current = _get_source(db, source_id)
         if current['kind'] != 'snapshot':
             raise RemoteError('只能向离线快照类型的来源导入文件')
+        if db.execute('select 1 from remote_device_snapshots where source_id=?', (source_id,)).fetchone():
+            raise RemoteError('设备快照不能混入原始日志，请单独导入')
         target_id = source_id
         with db:
             imported = merge_events(db, target_id, rows)
@@ -1335,6 +1415,7 @@ def main(argv=None, db_path=None):
     sub = parser.add_subparsers(dest='cmd', required=True)
 
     sub.add_parser('list')
+    sub.add_parser('export-local', help='Export this desktop’s cached local history only')
 
     p_get = sub.add_parser('get')
     p_get.add_argument('id')
@@ -1365,7 +1446,12 @@ def main(argv=None, db_path=None):
     args = parser.parse_args(argv)
     db = open_db(db_path)
     try:
-        if args.cmd == 'list':
+        if args.cmd == 'export-local':
+            payload = json.dumps(export_local(db), separators=(',', ':'))
+            if len(payload) > MAX_SNAPSHOT_BYTES:
+                raise RemoteError('设备快照超过 64 MB 上限')
+            sys.stdout.write(payload)
+        elif args.cmd == 'list':
             _emit({'ok': True, 'sources': collect.list_remote_sources(db)})
         elif args.cmd == 'get':
             _emit({'ok': True, 'source': get_source_detail(db, args.id)})

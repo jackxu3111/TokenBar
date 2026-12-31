@@ -562,6 +562,13 @@ def ensure_remote_schema(db):
             foreign key(source_id) references remote_sources(id) on delete cascade
         );
         create index if not exists idx_remote_events_source on remote_events(source_id);
+        create table if not exists remote_device_snapshots(
+            source_id text primary key references remote_sources(id) on delete cascade,
+            device_id text not null unique,
+            generated_at integer not null,
+            records integer not null,
+            data text not null
+        );
         create table if not exists meta(key text primary key, value text not null);
     """)
     cols = {row[1] for row in db.execute('pragma table_info(remote_sources)').fetchall()}
@@ -725,8 +732,9 @@ def display_http_origin(url):
 def list_remote_sources(db, zone=None):
     rows = db.execute("""
         select s.id, s.name, s.kind, s.config, s.enabled, s.auto_sync,
-               s.last_sync, s.last_attempt, s.last_error, coalesce(c.cnt, 0)
+               s.last_sync, s.last_attempt, s.last_error, coalesce(d.records, c.cnt, 0)
         from remote_sources s
+        left join remote_device_snapshots d on d.source_id = s.id
         left join (select source_id, count(*) as cnt from remote_events group by source_id) c
           on c.source_id = s.id
         order by s.sort_order, s.created_at, s.id
@@ -799,8 +807,15 @@ def remote_rows(db, seen, zone=None):
         counts[2] = _clamp_int(counts[2] + int(o))
         counts[3] = _clamp_int(counts[3] + int(r))
         counts[4] = _clamp_int(counts[4] + int(w))
-    return [[day, app, model, sid, *counts, source_id]
+    rows = [[day, app, model, sid, *counts, source_id]
             for (day, app, model, sid, source_id), counts in grouped.items()]
+    # Device snapshots retain both immutable CC Switch dates and re-zoneable timestamps.
+    for source_id, data in db.execute("""
+        select d.source_id, d.data from remote_device_snapshots d
+        join remote_sources s on s.id=d.source_id where s.enabled=1
+    """):
+        rows.extend([*row, source_id] for row in group_days(json.loads(data), zone))
+    return rows
 
 
 # USD per million tokens: input, output, cache read, cache write.

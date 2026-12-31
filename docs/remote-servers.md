@@ -105,6 +105,47 @@ curl -H "Authorization: Bearer 替换为你的随机令牌" http://127.0.0.1:876
 
 ## 方式三：离线 JSON 快照导入（适合隔离网络或历史归档）
 
+### 两台运行 TokenBar 的电脑对账
+
+先刷新各自的看板，再在每台电脑上运行对应命令。设备快照包含最近一次采集的本机 CC Switch 历史和去重后的日志增量，保留原始日期、时间戳、匿名会话和请求数。它会生成随机设备标识供下次更新使用，不包含远程来源、项目名、定价或连接配置。
+
+```sh
+# macOS，在应用的 Contents/Resources 目录运行
+/usr/bin/python3 -IB remote.py export-local > ~/mac-device.json
+```
+
+```bat
+:: Windows，在便携包目录使用 cmd.exe 运行
+runtime\python.exe -IB runtime\remote.py export-local > "%USERPROFILE%\windows-device.json"
+```
+
+在对端「设置 → 远程来源」停用同一台机器的旧日志来源，再导入设备快照。再次导入同一设备会整份替换，重复导入不会累加。独立的 GCP 等来源需要分别接入两端。查看「全部来源」时，两端应选择相同的统计时区、时段和智能体筛选。默认情况下，后续新增用量需要重新交换快照。
+
+### 可选的 Orca 双向自动同步
+
+仓库根目录的 `orca_sync.py` 支持已互相导入设备快照的 Mac 和 Windows。它使用已配对的 Orca 终端，每轮在指定的 Windows 工作区短暂打开一个专用终端。两边按每 512 条一组核对缓存，传输变化的记录并验证完整性，复用原来源。其他来源和价格偏好保持独立。压缩后的匿名用量可能出现在 Orca 终端记录中，仅限自己信任的设备和工作区使用。
+
+Mac 的用户级 LaunchAgent 每 5 分钟检查一次，要求 Mac 已登录、处于唤醒状态且两端 Orca 可连接。同步只读各自的本机采集缓存，TokenBar 退出后该端的新用量需要等应用重新采集。看板在自身下一轮刷新时显示更新。断线时保留已有缓存，下次运行继续对账。如果传输中断时仅一端完成写入，下次会补齐另一端。
+
+**安装位置与配置**
+
+1. Mac 应用安装在 `~/Applications/TokenBar.app`，Windows 应用安装在 `%LOCALAPPDATA%\Programs\TokenBar`。在两端各自的数据目录（Mac 为 `~/Library/Application Support/TokenBar`，Windows 为 `%LOCALAPPDATA%\TokenBar`）创建 `OrcaSync` 子目录，放入相同的 `orca_sync.py`。
+2. 各自创建 `OrcaSync/config.json`，字段 `device` 为本机设备 ID（`usage.sqlite` 中的 `SELECT value FROM meta WHERE key='device_id'`），`peer` 为对端 ID（按来源名从 `remote_device_snapshots` 和 `remote_sources` 关联查询）。Mac 还需填写 `orca`（Orca CLI 绝对路径）、`environment`（配对的 Windows 环境 ID）和 `worktree`（目标工作区完整的 `id:` 选择器）。请勿将本机配置提交到仓库。
+3. 在 Mac 的 `~/Library/LaunchAgents/org.tokenbar.orca-sync.plist` 配置 `Label` 为 `org.tokenbar.orca-sync`、`RunAtLoad` 为 true、`StartInterval` 为 300，`ProgramArguments` 依次为 `/usr/bin/python3`、`-IB` 和脚本的绝对路径。用下方恢复命令加载。
+
+**运行状态与暂停**
+
+两端的 `OrcaSync/status.json` 记录最近一次运行结果和时间。Mac 的 `state` 为 `ok` 表示双方完成本轮核对，`retry` 表示下一轮重试。没有变化时不重写快照，因此来源卡片上的导入时间可以早于最近一次成功核对时间。停用任一端对应的设备快照会阻止后续交换。要停止定时唤起终端，在 Mac 暂停 LaunchAgent。
+
+```sh
+# 暂停
+launchctl bootout "gui/$(id -u)/org.tokenbar.orca-sync"
+# 恢复
+launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/org.tokenbar.orca-sync.plist"
+```
+
+### 只有智能体日志的服务器
+
 在服务器上导出一次快照文件：
 
 ```sh
