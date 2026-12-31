@@ -87,6 +87,7 @@ namespace TokenBar
                     bool unpriced = src == PriceSource.Fallback || src == PriceSource.Missing;
                     if (k.IndexOf(query, StringComparison.OrdinalIgnoreCase) < 0 || (missing && !unpriced)) continue;
                     var row = new Canvas { Height = 32, Cursor = Cursors.Hand, Background = k == priceKey ? Hover : Brushes.Transparent };
+                    RoundRow(row);
                     TextAt(row, k, 6, 6, 320, 12).ToolTip = k;
                     TextAt(row, Count(pair.Value), 335, 6, 92, 12, Ink, false, TextAlignment.Right);
                     TextAt(row, Badge(src), 449, 6, 62, 12, src == PriceSource.Missing ? Brushes.DarkOrange : Blue);

@@ -41,7 +41,7 @@ with tempfile.TemporaryDirectory() as temp:
         assert read_status() == {'state': 'uninitialized', 'stale': True}
         (settings / 'options.json').write_text(json.dumps(dict(zone='UTC', chinese='1', cost='1', fx='7.25')))
         (settings / 'prices.json').write_text(json.dumps({'bad': [1], 'valid': [1, 2, 3, 4]}))
-        views = ('compact', 'expanded', 'settings', 'zone', 'prices', 'remotes', 'projects', 'project-focus', 'projects-pinned', 'project-manager', 'report', 'cache')
+        views = ('compact', 'expanded', 'settings', 'floating', 'zone', 'prices', 'remotes', 'projects', 'project-focus', 'projects-pinned', 'project-manager', 'report', 'cache')
         annual_sizes = {f'annual-{i}': (720, 760) for i in range(1, 6)}
         annual_sizes['annual-poster'] = (960, 1200)
         views += tuple(annual_sizes)

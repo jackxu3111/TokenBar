@@ -657,12 +657,18 @@ namespace TokenBar
             page = "main"; Render(); UpdateLayout();
             data.rows = origRowsForAgents;
 
+            source = "remote-1"; selected = Today; projectScope = null; agent = "codex";
+            if (!AgentUsageHint("claude").Contains(13700L.ToString("N0") + " Token") ||
+                !AgentUsageHint("codex").Contains("0 Token")) return 79;
             agent = null; projectScope = null; group = 3; days = 7; sortByCost = false; selected = null; source = "";
+            int floatingCheck = CheckFloatingWindow();
+            if (floatingCheck != 0) return floatingCheck;
             var views = new[]
             {
                 new { name = "compact", page = "main", expand = false, g = 3, scope = (string)null },
                 new { name = "expanded", page = "main", expand = true, g = 0, scope = (string)null },
                 new { name = "settings", page = "settings", expand = true, g = 3, scope = (string)null },
+                new { name = "floating", page = "floating", expand = true, g = 3, scope = (string)null },
                 new { name = "zone", page = "zone", expand = true, g = 3, scope = (string)null },
                 new { name = "prices", page = "prices", expand = true, g = 3, scope = (string)null },
                 new { name = "remotes", page = "remotes", expand = true, g = 3, scope = (string)null },
@@ -674,6 +680,17 @@ namespace TokenBar
                 Render();
                 if (name == "compact") Show();
                 UpdateLayout();
+                if (name == "compact" && !SystemParameters.HighContrast)
+                {
+                    var selector = canvas.Children.OfType<System.Windows.Controls.ComboBox>().Single();
+                    selector.IsDropDownOpen = true;
+                    selector.UpdateLayout();
+                    var popup = selector.Template.FindName("PART_Popup", selector) as System.Windows.Controls.Primitives.Popup;
+                    var border = popup?.Child as System.Windows.Controls.Border;
+                    if (border == null || !popup.IsOpen || border.CornerRadius.TopLeft < 8 || !menuOpen)
+                        throw new InvalidDataException("Source menu");
+                    selector.IsDropDownOpen = false;
+                }
                 var bmp = new RenderTargetBitmap((int)Math.Ceiling(Width), (int)Math.Ceiling(Height), 96, 96, PixelFormats.Pbgra32);
                 bmp.Render(frame);
                 var enc = new PngBitmapEncoder();
@@ -703,6 +720,44 @@ namespace TokenBar
             editingProjectId = null; prefs.projectAliases.Clear(); prefs.pinnedProjects.Clear();
             CheckAnnual();
             Close(); return 0;
+        }
+
+        static int CheckFloatingWindow()
+        {
+            var legacy = new Preferences { badgeVersion = 0, badge = false, badgeEdge = "bottom", badgeX = 1800, badgeY = 1000 };
+            if (!NormalizeFloatingPrefs(legacy)) return 80;
+            if (legacy.badgeVersion != 2 || !legacy.badge || legacy.badgeEdge != "right" || !Near(legacy.badgeEdgeRatio, 0.24) ||
+                !legacy.badgeAutoHide || legacy.badgeHoverOpen || !legacy.hotkeyEnabled) return 81;
+            legacy.badge = false;
+            if (NormalizeFloatingPrefs(legacy) || legacy.badge) return 82;
+
+            var wa = new Rect(0, 0, 1920, 1040);
+            var tuckedRight = TokenBar.Badge.ComputeTuckedRect(wa, "right", 0.24);
+            if (tuckedRight.Width != TokenBar.Badge.TabThickness || tuckedRight.Height != TokenBar.Badge.TabLength ||
+                tuckedRight.Right != 1920 || tuckedRight.Top < 44 || tuckedRight.Top >= 320) return 83;
+
+            var snapRight = TokenBar.Badge.SnapAfterDrag(wa, new Rect(1795, 220, 120, 34));
+            if (snapRight.Edge != "right") return 84;
+            var snapLeft = TokenBar.Badge.SnapAfterDrag(wa, new Rect(8, 220, 120, 34));
+            if (snapLeft.Edge != "left") return 85;
+            var snapTop = TokenBar.Badge.SnapAfterDrag(wa, new Rect(800, 6, 120, 34));
+            if (snapTop.Edge != "top") return 86;
+            var snapCenter = TokenBar.Badge.SnapAfterDrag(wa, new Rect(900, 500, 120, 34));
+            if (snapCenter.Edge != "free") return 87;
+            var snapBottom = TokenBar.Badge.SnapAfterDrag(wa, new Rect(900, 1000, 120, 34));
+            if (snapBottom.Edge != "free" || snapBottom.Y + 34 > wa.Bottom) return 88;
+
+            var upperBadge = new Rect(1790, 232, 130, 34);
+            var below = ComputePanelPlacement(wa, 580, 443, upperBadge, "right");
+            if (below.OpenUpward || below.Top < upperBadge.Bottom || below.Top + 443 > wa.Bottom || below.Left + 580 > wa.Right) return 89;
+
+            var lowerBadge = new Rect(1790, 960, 130, 34);
+            var above = ComputePanelPlacement(wa, 580, 443, lowerBadge, "right");
+            if (!above.OpenUpward || above.Top + 443 > lowerBadge.Top || above.Top < wa.Top) return 90;
+
+            var noBadge = ComputePanelPlacement(wa, 580, 443, null, "right");
+            if (noBadge.OpenUpward || noBadge.Top != wa.Top + 14 || noBadge.Left != wa.Right - 580 - 16) return 91;
+            return 0;
         }
     }
 }

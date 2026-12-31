@@ -78,6 +78,7 @@ namespace TokenBar
         {
             var tint = pinned ? ColorOf("0F1157D1") : Brushes.Transparent;
             var row = new Canvas { Width = 505, Height = 46, Background = tint };
+            RoundRow(row);
             GlyphButton(row, pinned ? PinGlyph(Blue, true) : PinGlyph(Muted, false), 2, 7,
                 pinned ? "取消置顶" : "置顶到顶部", () => { TogglePinProject(pid); Render(); });
             ProjectInfo info = null;

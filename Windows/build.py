@@ -40,6 +40,7 @@ refs = cache/'build/.NETFramework/v4.8'
 assemblies = ['mscorlib','System','System.Core','System.Drawing','System.Windows.Forms','System.Web.Extensions','System.Net.Http','WindowsBase','PresentationCore','PresentationFramework','System.Xaml','System.Xml']
 subprocess.run(['dotnet',str(compiler),'-nologo','-nostdlib+','-noconfig','-target:winexe','-platform:x64',
     '-optimize+','-deterministic+','-utf8output','-win32icon:Assets/TokenBar.ico','-win32manifest:Windows/app.manifest',
+    '-resource:Windows/Controls.xaml,TokenBar.Controls.xaml',
     '-out:'+str(out/'TokenBar.exe'),*['-r:'+str(refs/(a+'.dll')) for a in assemblies],
     *map(str,sorted(Path('Windows').glob('*.cs')))],check=True)
 for f in ('collect.py','projects.py','remote.py','remote_agent.py','agent_catalog.py','builtin_prices.json','README.md','LICENSE','NOTICE.md'):

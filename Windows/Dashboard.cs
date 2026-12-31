@@ -19,8 +19,12 @@ namespace TokenBar
 {
     public sealed class Preferences
     {
-        public bool chinese, yuan, cost, manual, badge;
+        public bool chinese, yuan, cost, manual, badge = true;
+        public int badgeVersion;
         public double badgeX = -1, badgeY = -1;
+        public string badgeEdge = "right";
+        public double badgeEdgeRatio = 0.24;
+        public bool badgeAutoHide = true, badgeLocked, badgeHoverOpen, hotkeyEnabled = true;
         public string zone = "Asia/Shanghai", fxDate = "";
         public double transparency = .56, fx;
         public DateTime checkedUtc;
@@ -258,6 +262,31 @@ namespace TokenBar
             }
         }
 
+        internal static bool NormalizeFloatingPrefs(Preferences p)
+        {
+            if (p.badgeVersion < 2)
+            {
+                p.badgeVersion = 2;
+                p.badge = true;
+                p.badgeEdge = "right";
+                p.badgeEdgeRatio = 0.24;
+                p.badgeX = -1;
+                p.badgeY = -1;
+                p.badgeAutoHide = true;
+                p.badgeLocked = false;
+                p.badgeHoverOpen = false;
+                p.hotkeyEnabled = true;
+                return true;
+            }
+            if (p.badgeEdge != "right" && p.badgeEdge != "left" && p.badgeEdge != "top" && p.badgeEdge != "free")
+                p.badgeEdge = "right";
+            if (double.IsNaN(p.badgeEdgeRatio) || double.IsInfinity(p.badgeEdgeRatio))
+                p.badgeEdgeRatio = 0.24;
+            else
+                p.badgeEdgeRatio = Math.Max(0.06, Math.Min(0.88, p.badgeEdgeRatio));
+            return false;
+        }
+
         public Dashboard(bool testing)
         {
             smoke = testing;
@@ -273,6 +302,8 @@ namespace TokenBar
                 prefs.cost = old.ContainsKey("cost") && old["cost"] == "1";
                 if (old.ContainsKey("fx")) double.TryParse(old["fx"], NumberStyles.Float, CultureInfo.InvariantCulture, out prefs.fx);
             }
+            bool migratedFloating = NormalizeFloatingPrefs(prefs);
+            if (migratedFloating && !testing) Save();
             prefs.order = (prefs.order ?? new List<string>()).Where(k => !String.IsNullOrEmpty(k))
                 .Concat(Names.Keys).Distinct().ToList();
             prefs.selected = (prefs.selected ?? new List<string>()).Where(k => !String.IsNullOrEmpty(k)).Distinct().ToList();
@@ -312,7 +343,7 @@ namespace TokenBar
             };
             PreviewMouseDown += (s, e) => { if (!IsActive) Activate(); };
             Deactivated += (s, e) => { if (!smoke && !menuOpen && !dialogOpen) Dismiss(); };
-            Closed += (s, e) => { CloseAnnualWindowHost(); UnsubscribeAnnualEvents(); badge?.Close(); tray.Dispose(); poll.Stop(); hover.Stop(); };
+            Closed += (s, e) => { CloseAnnualWindowHost(); UnregisterHotKeySafe(); UnsubscribeSystemEvents(); badge?.Close(); tray.Dispose(); poll.Stop(); hover.Stop(); };
             RecomputeAnnualBanner();
             if (!testing) InitTray();
         }
@@ -589,11 +620,17 @@ namespace TokenBar
             {
                 if (!testing && !first) return 0;
                 var app = new Application();
+                if (!SystemParameters.HighContrast)
+                {
+                    using (var stream = typeof(Dashboard).Assembly.GetManifestResourceStream("TokenBar.Controls.xaml"))
+                        app.Resources.MergedDictionaries.Add((ResourceDictionary)System.Windows.Markup.XamlReader.Load(stream));
+                }
                 var window = new Dashboard(testing);
                 if (testing) return window.Smoke();
                 app.Startup += (s, e) =>
                 {
-                    if (!args.Contains("--background")) window.Popup(false);
+                    window.UpdateTray();
+                    if (!args.Contains("--background")) window.Popup(false, PanelTrigger.Launch);
                     _ = window.RefreshUsage();
                 };
                 app.Run();

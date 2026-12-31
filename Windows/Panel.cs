@@ -50,7 +50,7 @@ namespace TokenBar
         }
         static Border Chip(Canvas p, string text, double x, double y, double w, Action click, bool active = false, double h = 25)
         {
-            var b = Box(p, x, y, w, h, active ? Blue : Track, 6);
+            var b = Box(p, x, y, w, h, active ? Blue : Track, 8);
             b.Child = new TextBlock
             {
                 Text = text,
@@ -68,6 +68,25 @@ namespace TokenBar
             b.MouseEnter += (s, e) => { if (!active) b.Background = Hover; };
             b.MouseLeave += (s, e) => { if (!active) b.Background = Track; };
             return b;
+        }
+        static void RoundRow(Canvas row)
+        {
+            row.SizeChanged += (s, e) => row.Clip = new RectangleGeometry(new Rect(e.NewSize), 8, 8);
+        }
+        void SettingsButton(Canvas p)
+        {
+            var button = Chip(p, "设置", 410, 14, 60, () => { page = "settings"; Render(); });
+            var label = (TextBlock)button.Child;
+            button.Child = null;
+            var content = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Center };
+            content.Children.Add(new System.Windows.Shapes.Path
+            {
+                Width = 15, Height = 15, Margin = new Thickness(0, 0, 5, 0), Stretch = Stretch.Uniform,
+                Stroke = Ink, StrokeThickness = 1.45, StrokeLineJoin = PenLineJoin.Round,
+                Data = Geometry.Parse("M9.5,2 H14.5 L15,4.6 17,5.8 19.6,5 22,9 20,11 V13 L22,15 19.6,19 17,18.2 15,19.4 14.5,22 H9.5 L9,19.4 7,18.2 4.4,19 2,15 4,13 V11 L2,9 4.4,5 7,5.8 9,4.6 Z M15.5,12 A3.5,3.5 0 1 1 8.5,12 A3.5,3.5 0 1 1 15.5,12 Z")
+            });
+            content.Children.Add(label);
+            button.Child = content;
         }
         static void Segments(Canvas p, double x, double y, double w, string[] labels, int current, Action<int> change)
         {
@@ -118,7 +137,7 @@ namespace TokenBar
             }
             shareReport = null;
             Put(p, Logo("TokenBar", 32), 14, 10, 32, 32);
-            TextAt(p, page == "main" ? "TokenBar" : page == "prices" ? "模型定价" : page == "zone" ? "统计时区" : page == "projects" ? "项目管理" : (page == "remotes" || page == "remote-edit") ? "远程来源" : "设置", 51, 14, 94, 17, Ink, true);
+            TextAt(p, page == "main" ? "TokenBar" : page == "prices" ? "模型定价" : page == "zone" ? "统计时区" : page == "projects" ? "项目管理" : page == "floating" ? "桌面悬浮窗" : (page == "remotes" || page == "remote-edit") ? "远程来源" : "设置", 51, 14, page == "main" ? 94 : 116, 17, Ink, true);
             var report = Current();
             if (page == "main")
             {
@@ -146,6 +165,9 @@ namespace TokenBar
                         VerticalContentAlignment = VerticalAlignment.Center,
                         ToolTip = "切换本机与已接入的远程来源，离线可用"
                     }, 248, 14, 118, 25);
+                    System.Windows.Automation.AutomationProperties.SetName(selector, "切换来源");
+                    selector.DropDownOpened += (s, e) => menuOpen = true;
+                    selector.DropDownClosed += (s, e) => menuOpen = false;
                     selector.SelectionChanged += (s, e) =>
                     {
                         var next = selector.SelectedValue as string ?? "";
@@ -153,13 +175,13 @@ namespace TokenBar
                     };
                 }
                 Chip(p, busy || syncingRemotes ? "…" : "↻", 373, 14, 31, () => { _ = RefreshUsage(true); }).ToolTip = "刷新用量、远程来源和汇率";
-                Chip(p, "⚙ 设置", 410, 14, 60, () => { page = "settings"; Render(); });
+                SettingsButton(p);
                 Chip(p, "模型定价", 477, 14, 69, () => { page = "prices"; Render(); });
                 Overview(report, bannerH);
             }
             else
             {
-                bool backToSettings = page == "zone" || page == "projects" || page == "remotes" || page == "tools";
+                bool backToSettings = page == "zone" || page == "projects" || page == "remotes" || page == "tools" || page == "floating";
                 string backLabel = backToSettings ? "返回设置" : page == "remote-edit" ? "返回列表" : "完成";
                 Chip(p, backLabel, 463, 14, 82, () =>
                 {
@@ -170,6 +192,7 @@ namespace TokenBar
                     Render();
                 }, true);
                 if (page == "settings") SettingsPage();
+                if (page == "floating") FloatingPage();
                 if (page == "tools") ToolDirectory();
                 if (page == "zone") ZonePage();
                 if (page == "remotes") RemotePage();
@@ -179,6 +202,11 @@ namespace TokenBar
             }
             if (expanded || page != "main") Footer();
             else if (error != "") TextAt(p, error, 18, 393 + bannerH, 182, 11, Brushes.DarkRed).ToolTip = error;
+            else if (preview)
+            {
+                TextAt(p, $"今日 {report.Today.Tokens:N0} Token", 18, 393 + bannerH, 185, 11, Blue, true);
+                TextAt(p, $"今日估值 {Money(report.Today.Cost)}", 360, 393 + bannerH, 184, 11, Muted, false, TextAlignment.Right);
+            }
             UpdateTray();
         }
         void ChangeSource(string next)
@@ -264,7 +292,8 @@ namespace TokenBar
             else
             {
                 long localTokens = r.SourceTokens.ContainsKey("local") ? r.SourceTokens["local"] : 0;
-                splitTip = String.Join("\n", activeSources.Select(s => s.name + "：" + Count(r.SourceTokens.ContainsKey(s.id) ? r.SourceTokens[s.id] : 0)));
+                splitTip = $"本机：{localTokens:N0} Token\n" + String.Join("\n", activeSources.Select(s =>
+                    $"{s.name}：{(r.SourceTokens.ContainsKey(s.id) ? r.SourceTokens[s.id] : 0):N0} Token"));
                 if (activeSources.Length == 1)
                 {
                     var single = activeSources[0];
@@ -355,6 +384,7 @@ namespace TokenBar
                 var t = pair.Value;
                 double share = (double)t.Tokens / Math.Max(1, report.Sum.Tokens);
                 var row = new Canvas { Width = 510, Height = 31, Background = Brushes.Transparent, HorizontalAlignment = HorizontalAlignment.Left };
+                RoundRow(row);
                 list.Children.Add(row);
                 string title = key;
                 bool unknown = group == 3 && key == "";

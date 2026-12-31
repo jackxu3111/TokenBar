@@ -41,6 +41,7 @@ namespace TokenBar
                 foreach (var id in Zones.Where(z => (ZoneName(z) + " " + z).IndexOf(search.Text, StringComparison.OrdinalIgnoreCase) >= 0))
                 {
                     var button = new Canvas { Width = 505, Height = 38, Cursor = Cursors.Hand, Background = id == prefs.zone ? Hover : Brushes.Transparent };
+                    RoundRow(button);
                     TextAt(button, ZoneName(id), 10, 8, 258, 13, Ink, true);
                     TextAt(button, id == prefs.zone ? "✓   " + id : id, 270, 8, 224, 12, Blue, false, TextAlignment.Right);
                     button.MouseLeftButtonUp += (s, e) =>
@@ -59,6 +60,12 @@ namespace TokenBar
             var key = sorted[from]; sorted.RemoveAt(from); sorted.Insert(to, key);
             int j = 0;
             for (int i = 0; i < order.Count; i++) if (visible.Contains(order[i])) order[i] = sorted[j++];
+        }
+        string AgentUsageHint(string key)
+        {
+            var total = new Report(data, Today, days, selected, key, 0, custom, source, Included, projectScope).Sum;
+            string period = selected?.ToString("yyyy-MM-dd") ?? (days == 0 ? "全部历史" : days == 1 ? "今天" : $"近 {days} 天");
+            return $"{NameOf(key)}  ·  {period}\n{total.Tokens:N0} Token  ·  {total.Records:N0} 次\nAPI 估值  {Money(total.Cost)}";
         }
         void AgentStrip(Canvas p, Report report)
         {
@@ -94,7 +101,19 @@ namespace TokenBar
                 string key = keys[n];
                 var tile = Box(p, x, 56, Math.Max(25.0, pitch - 3), 29, agent == key ? Hover : Brushes.Transparent);
                 tile.Child = Logo(key, key == "agy" ? 25 : 20);
-                tile.Cursor = Cursors.Hand; tile.ToolTip = NameOf(key) + " · 拖动排序";
+                tile.Cursor = Cursors.Hand;
+                var hint = new ToolTip { Placement = System.Windows.Controls.Primitives.PlacementMode.Bottom,
+                    PlacementTarget = tile, VerticalOffset = 5, FontSize = 13 };
+                tile.ToolTip = hint;
+                ToolTipService.SetInitialShowDelay(tile, 160);
+                ToolTipService.SetBetweenShowDelay(tile, 350);
+                tile.ToolTipOpening += (s, e) =>
+                {
+                    if (dragging || Mouse.Captured != null) { e.Handled = true; return; }
+                    hint.Content = AgentUsageHint(key);
+                };
+                tile.MouseEnter += (s, e) => { if (!dragging) tile.Background = Hover; };
+                tile.MouseLeave += (s, e) => { if (!dragging && agent != key) tile.Background = Brushes.Transparent; };
                 if (agent == key) { tile.BorderBrush = Blue; tile.BorderThickness = new Thickness(1); }
                 tiles.Add(tile);
                 tile.MouseLeftButtonDown += (s, e) =>
@@ -211,10 +230,118 @@ namespace TokenBar
             UpdateList();
         }
 
+        static string FloatingEdgeName(string edge)
+        {
+            switch (edge)
+            {
+                case "left": return "左侧贴边";
+                case "top": return "顶部贴边";
+                case "free": return "自由位置";
+                default: return "右侧贴边";
+            }
+        }
+        string FloatingStatusSummary()
+        {
+            string keyText = prefs.hotkeyEnabled ? " · Alt+Shift+T" : "";
+            if (!prefs.badge) return "已隐藏" + keyText;
+            return FloatingEdgeName(prefs.badgeEdge) +
+                (prefs.badgeAutoHide && prefs.badgeEdge != "free" ? " · 半隐藏" : "") + keyText;
+        }
+        void ResetBadgePosition()
+        {
+            prefs.badge = true;
+            prefs.badgeEdge = "right";
+            prefs.badgeEdgeRatio = 0.24;
+            prefs.badgeX = -1;
+            prefs.badgeY = -1;
+            prefs.badgeAutoHide = true;
+            prefs.badgeLocked = false;
+            Save();
+            UpdateTray();
+            badge?.RepositionToCurrentScreen();
+            if (IsVisible && (page == "floating" || page == "settings")) Render();
+        }
+        void FloatingPage()
+        {
+            var p = canvas;
+            Box(p, 18, 53, 528, 224, Soft, 14);
+            TextAt(p, "悬浮窗形态与位置", 31, 65, 160, 14, Ink, true);
+            Segments(p, 355, 62, 174, new[] { "开启", "关闭" }, prefs.badge ? 0 : 1, i =>
+            {
+                prefs.badge = i == 0;
+                Save();
+                UpdateTray();
+                Render();
+            });
+            TextAt(p, "停靠位置", 31, 108, 100, 13, Ink, true);
+            string[] edges = { "right", "left", "top", "free" };
+            int edgeIndex = Math.Max(0, Array.IndexOf(edges, prefs.badgeEdge));
+            Segments(p, 200, 105, 329, new[] { "右侧中上", "左侧中上", "顶部", "自由" }, edgeIndex, i =>
+            {
+                string next = edges[i];
+                if (next == prefs.badgeEdge) return;
+                prefs.badgeEdge = next;
+                prefs.badgeEdgeRatio = next == "top" ? 0.45 : 0.24;
+                if (next != "free") { prefs.badgeX = -1; prefs.badgeY = -1; }
+                Save();
+                UpdateTray();
+                Render();
+            });
+            TextAt(p, "贴边自动半隐藏", 31, 148, 120, 13, Ink, true);
+            TextAt(p, "闲置缩为边缘细条，靠近滑出胶囊", 31, 168, 290, 11, Muted);
+            Segments(p, 355, 146, 174, new[] { "开启", "关闭" }, prefs.badgeAutoHide ? 0 : 1, i =>
+            {
+                prefs.badgeAutoHide = i == 0;
+                Save();
+                UpdateTray();
+                Render();
+            });
+            TextAt(p, "锁定位置", 31, 194, 120, 13, Ink, true);
+            TextAt(p, "开启后不可拖动，防止误移", 31, 214, 290, 11, Muted);
+            Segments(p, 355, 192, 174, new[] { "已锁定", "可拖动" }, prefs.badgeLocked ? 0 : 1, i =>
+            {
+                prefs.badgeLocked = i == 0;
+                Save();
+                UpdateTray();
+                Render();
+            });
+            Chip(p, "恢复默认位置（右侧中上）", 31, 240, 192, ResetBadgePosition);
+            TextAt(p, FloatingStatusSummary(), 238, 243, 290, 11, prefs.badge ? Blue : Muted, false, TextAlignment.Right);
+
+            Box(p, 18, 291, 528, 178, Soft, 14);
+            TextAt(p, "防误碰与快捷呼出", 31, 303, 180, 14, Ink, true);
+            TextAt(p, "展开大看板方式", 31, 336, 130, 13, Ink, true);
+            TextAt(p, "仅单击可彻底避免误碰；长悬停需停留 0.45 秒", 31, 356, 310, 11, Muted);
+            Segments(p, 355, 334, 174, new[] { "仅单击", "长悬停" }, prefs.badgeHoverOpen ? 1 : 0, i =>
+            {
+                prefs.badgeHoverOpen = i == 1;
+                Save();
+                Render();
+            });
+            TextAt(p, "系统托盘图标", 31, 386, 100, 13, Ink, true);
+            TextAt(p, "左键单击展开 · 右键快捷菜单 · 已关闭托盘悬停防误触", 134, 386, 394, 12, Muted);
+            TextAt(p, "全局快捷键", 31, 422, 100, 13, Ink, true);
+            string hkStatus = !prefs.hotkeyEnabled ? "已关闭" : smoke ? "Alt+Shift+T" : hotkeyConflict ? "Alt+Shift+T · 已被占用" : "Alt+Shift+T · 已生效";
+            TextAt(p, hkStatus, 134, 422, 210, 12, hotkeyConflict && prefs.hotkeyEnabled ? Brushes.DarkRed : prefs.hotkeyEnabled ? Blue : Muted);
+            Segments(p, 355, 419, 174, new[] { "开启", "关闭" }, prefs.hotkeyEnabled ? 0 : 1, i =>
+            {
+                prefs.hotkeyEnabled = i == 0;
+                Save();
+                SyncHotKey();
+                Render();
+            });
+
+            Box(p, 18, 483, 528, 140, Soft, 14);
+            TextAt(p, "使用说明", 31, 498, 140, 14, Ink, true);
+            TextAt(p, "·  贴边半隐藏时，鼠标靠近细条仅滑出胶囊查看今日数字，单击才展开大看板。", 31, 528, 496, 12, Muted);
+            TextAt(p, "·  悬浮窗开启时，从托盘或快捷键呼出会紧贴悬浮窗展开；关闭时从屏幕上方展开。", 31, 558, 496, 12, Muted);
+            TextAt(p, "·  右键悬浮窗或系统托盘，可随时切换显示/隐藏、今日 Token/费用、锁定或重置位置。", 31, 588, 496, 12, Muted);
+        }
+
         void SettingsPage()
         {
             var p = canvas;
-            Box(p, 18, 53, 528, 242, Soft, 14);
+            Box(p, 18, 53, 528, 275, Soft, 14);
             TextAt(p, "玻璃透明度", 31, 65, 120, 14, Ink, true);
             var pct = TextAt(p, prefs.transparency.ToString("P0"), 360, 65, 75, 12, Muted);
             Chip(p, "恢复默认", 442, 62, 87, () => { prefs.transparency = .56; Save(); Render(); });
@@ -226,42 +353,37 @@ namespace TokenBar
             TextAt(p, "计数方式", 31, 126, 120, 13, Ink, true);
             TextAt(p, Count(123450000), 134, 126, 135, 12, Blue);
             Segments(p, 284, 123, 245, new[] { "中文 · 万 / 亿", "英文 · K / M / B" }, prefs.chinese ? 0 : 1, i => { prefs.chinese = i == 0; Save(); Render(); });
-            TextAt(p, "今日显示", 31, 159, 73, 13, Ink, true);
-            var badgeToggle = Put(p, new CheckBox
-            {
-                Content = "悬浮",
-                IsChecked = prefs.badge,
-                FontSize = 12,
-                ToolTip = "在任务栏上方显示可拖动的今日用量"
-            }, 216, 159, 66, 21);
-            badgeToggle.Click += (s, e) => { prefs.badge = badgeToggle.IsChecked == true; Save(); UpdateTray(); };
+            TextAt(p, "今日显示", 31, 159, 90, 13, Ink, true);
             var today = Current().Today;
-            TextAt(p, prefs.cost ? Money(today.Cost) : Count(today.Tokens), 103, 159, 110, 12, Blue);
+            TextAt(p, prefs.cost ? Money(today.Cost) : Count(today.Tokens), 134, 159, 138, 12, Blue);
             Segments(p, 284, 156, 245, new[] { "今日 Token", "今日费用" }, prefs.cost ? 1 : 0, i => { prefs.cost = i == 1; Save(); Render(); });
-            TextAt(p, "统计时区", 31, 192, 110, 13, Ink, true); TextAt(p, data.today, 134, 192, 125, 12, Muted);
-            Chip(p, ZoneName(prefs.zone) + "   ›", 284, 189, 243, () => { page = "zone"; Render(); });
-            TextAt(p, "项目管理", 31, 225, 90, 13, Ink, true);
+            TextAt(p, "桌面悬浮窗", 31, 192, 90, 13, Ink, true);
+            TextAt(p, FloatingStatusSummary(), 134, 192, 248, 12, prefs.badge ? Blue : Muted);
+            Chip(p, "悬浮窗设置   ›", 390, 189, 137, () => { page = "floating"; Render(); });
+            TextAt(p, "统计时区", 31, 225, 110, 13, Ink, true); TextAt(p, data.today, 134, 225, 125, 12, Muted);
+            Chip(p, ZoneName(prefs.zone) + "   ›", 284, 222, 243, () => { page = "zone"; Render(); });
+            TextAt(p, "项目管理", 31, 258, 90, 13, Ink, true);
             int pinnedCount = prefs.pinnedProjects.Count, aliasCount = prefs.projectAliases.Count;
-            TextAt(p, pinnedCount + aliasCount == 0 ? "自命名、置顶与排序" : "已置顶 " + pinnedCount + " 个 · 自命名 " + aliasCount + " 个", 134, 225, 245, 12, Muted);
-            Chip(p, "管理项目   ›", 390, 222, 137, () => OpenProjectManager());
+            TextAt(p, pinnedCount + aliasCount == 0 ? "自命名、置顶与排序" : "已置顶 " + pinnedCount + " 个 · 自命名 " + aliasCount + " 个", 134, 258, 245, 12, Muted);
+            Chip(p, "管理项目   ›", 390, 255, 137, () => OpenProjectManager());
             var allSources = AllSources();
             var activeCount = ActiveSources().Length;
-            TextAt(p, "远程来源", 31, 258, 90, 13, Ink, true);
-            TextAt(p, allSources.Length == 0 ? "未接入" : $"已启用 {activeCount} / {allSources.Length}", 134, 258, 245, 12, Muted);
-            Chip(p, "管理远程来源   ›", 390, 255, 137, () => { remoteNotice = ""; page = "remotes"; Render(); });
+            TextAt(p, "远程来源", 31, 291, 90, 13, Ink, true);
+            TextAt(p, allSources.Length == 0 ? "未接入" : $"已启用 {activeCount} / {allSources.Length}", 134, 291, 245, 12, Muted);
+            Chip(p, "管理远程来源   ›", 390, 288, 137, () => { remoteNotice = ""; page = "remotes"; Render(); });
             var available = Available();
             var keys = prefs.order.Where(k => available.Contains(k) || prefs.selected.Contains(k)).ToArray();
-            TextAt(p, "统计智能体", 20, 309, 128, 15, Ink, true);
-            Chip(p, "工具与额度   ›", 123, 306, 117, () => { page = "tools"; Render(); });
-            Segments(p, 337, 306, 209, new[] { "自动识别", "手动选择" }, prefs.manual ? 1 : 0, i =>
+            TextAt(p, "统计智能体", 20, 342, 128, 15, Ink, true);
+            Chip(p, "工具与额度   ›", 123, 339, 117, () => { page = "tools"; Render(); });
+            Segments(p, 337, 339, 209, new[] { "自动识别", "手动选择" }, prefs.manual ? 1 : 0, i =>
                 SelectAgents(i == 0 ? null : prefs.selected.Count > 0 ? prefs.selected.ToArray() : available));
-            TextAt(p, prefs.manual ? "仅统计勾选的智能体，取消勾选保留原记录。" : "自动纳入新发现的日志和历史记录。点击智能体可切换到手动选择。", 20, 338, 523, 12, Muted);
-            TextAt(p, $"已选 {(prefs.manual ? prefs.selected.Count : available.Length)} / {keys.Length}", 20, 369, 95, 12, Ink, true);
-            Chip(p, "恢复图标顺序", 121, 364, 111, () => { prefs.order = Names.Keys.Concat(keys).Distinct().ToList(); Save(); Render(); });
-            Chip(p, $"仅选本机日志（{data.detected.Length}）", 238, 364, 157, () => SelectAgents(data.detected));
-            Chip(p, "全选", 401, 364, 69, () => SelectAgents(available));
-            Chip(p, "清空", 476, 364, 69, () => SelectAgents(new string[0]));
-            var list = Scroll(17, 398, 530, 234);
+            TextAt(p, prefs.manual ? "仅统计勾选的智能体，取消勾选保留原记录。" : "自动纳入新发现的日志和历史记录。点击智能体可切换到手动选择。", 20, 371, 523, 12, Muted);
+            TextAt(p, $"已选 {(prefs.manual ? prefs.selected.Count : available.Length)} / {keys.Length}", 20, 402, 95, 12, Ink, true);
+            Chip(p, "恢复图标顺序", 121, 397, 111, () => { prefs.order = Names.Keys.Concat(keys).Distinct().ToList(); Save(); Render(); });
+            Chip(p, $"仅选本机日志（{data.detected.Length}）", 238, 397, 157, () => SelectAgents(data.detected));
+            Chip(p, "全选", 401, 397, 69, () => SelectAgents(available));
+            Chip(p, "清空", 476, 397, 69, () => SelectAgents(new string[0]));
+            var list = Scroll(17, 431, 530, 201);
             var grid = new System.Windows.Controls.Primitives.UniformGrid { Columns = 2 };
             list.Children.Add(grid);
             foreach (var key in keys)
