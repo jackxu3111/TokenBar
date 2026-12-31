@@ -11,6 +11,8 @@ import Observation
     private var outsideClick: Any?
     private var escapeKey: Any?
     private var pending: Task<Void, Never>?
+    private var hoverMonitor: Task<Void, Never>?
+    private var hovering = false
     private var watcher: Task<Void, Never>?
     private var trackingMenus = Set<ObjectIdentifier>()
 
@@ -48,8 +50,19 @@ import Observation
         button.imagePosition = .imageLeading
         button.target = self
         button.action = #selector(toggle)
-        button.addTrackingArea(NSTrackingArea(rect: .zero,
-            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self))
+        if #available(macOS 27, *) {
+            // Scene-hosted status items can miss tracking-area callbacks.
+            hoverMonitor = Task { [weak self] in
+                while self != nil {
+                    do { try await Task.sleep(for: .milliseconds(100), tolerance: .milliseconds(20)) }
+                    catch { return }
+                    self?.updateHover()
+                }
+            }
+        } else {
+            button.addTrackingArea(NSTrackingArea(rect: .zero,
+                options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self))
+        }
         updateTitle()
     }
 
@@ -67,12 +80,42 @@ import Observation
         return window.convertToScreen(button.convert(button.bounds, to: nil))
     }
 
+    private var hoverFrame: NSRect? {
+        guard let frame = buttonFrame else { return nil }
+        if #available(macOS 27, *) {
+            guard let item, item.isVisible, let window = item.button?.window,
+                  window.isVisible, let screen = window.screen else { return nil }
+            return HoverRegion.statusFrame(button: frame, window: window.frame, screen: screen.frame)
+        }
+        return frame
+    }
+
+    private var pointerOnItem: Bool {
+        guard let frame = hoverFrame else { return false }
+        return HoverRegion.onButton(NSEvent.mouseLocation, button: frame)
+    }
+
+    private func updateHover() {
+        let inside = pointerOnItem
+        guard inside != hovering else { return }
+        hovering = inside
+        if inside {
+            schedulePreview()
+        } else {
+            pending?.cancel()
+        }
+    }
+
     @objc(mouseEntered:) func mouseEntered(with event: NSEvent) {
+        schedulePreview()
+    }
+
+    private func schedulePreview() {
         guard !panel.isVisible || dismissTask != nil else { return }
         pending?.cancel()
         pending = Task { [weak self] in
             do { try await Task.sleep(for: .milliseconds(180)) } catch { return }
-            guard let self, self.buttonFrame?.contains(NSEvent.mouseLocation) == true,
+            guard let self, self.pointerOnItem,
                   NSEvent.pressedMouseButtons == 0 else { return }
             self.show(preview: true)
         }
@@ -143,14 +186,14 @@ import Observation
             var outsideSince: ContinuousClock.Instant?
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .milliseconds(80)) } catch { return }
-                guard let self, self.panel.isVisible, let anchor = self.buttonFrame else { return }
+                guard let self, self.panel.isVisible else { return }
                 // Keep editing and sheets open until dismissed explicitly.
                 if self.store.settings || self.store.pricing || self.store.shareReport != nil || self.store.modalOpen || !self.trackingMenus.isEmpty ||
                     self.panel.attachedSheet != nil || NSEvent.pressedMouseButtons != 0 {
                     outsideSince = nil
                     continue
                 }
-                if HoverRegion.contains(NSEvent.mouseLocation, button: anchor, panel: self.panel.frame) {
+                if let anchor = self.hoverFrame, HoverRegion.contains(NSEvent.mouseLocation, button: anchor, panel: self.panel.frame) {
                     outsideSince = nil
                 } else if let start = outsideSince {
                     if start.duration(to: .now) >= .milliseconds(320) {
